@@ -77,6 +77,7 @@ $middleware = new \C1st\Middleware\OpenApiValidation('/path/to/openapi.json', [
 | exampleResponse            | bool      | false   | Return example response from openapi.json/openapi.yaml if route implementation is empty |
 | missingFormatException     | bool      | true    | Throw an exception if a format validator is missing |
 | pathNotFoundException      | bool      | true    | Throw an exception if the path is not found in openapi.json/openapi.yaml |
+| routePrefix                | string    | null    | Resolve the path from the matched Laravel route instead of matching the request URI against every path in the spec. Set it to the route prefix that the spec's server URL maps to, e.g. `api`. Routes not in the spec fall back to URI matching |
 | setDefaultParameters       | bool      | false   | Set the default parameter values for missing parameters and alter the request object |
 | strictEmptyArrayValidation | bool      | false   | Consider empty array when object is expected as validation error |
 | stripResponse              | bool      | false   | Strip additional attributes from response to prevent response validation error |
