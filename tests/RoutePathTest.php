@@ -1,6 +1,7 @@
 <?php
 
 use C1st\Middleware\OpenApiValidation;
+use C1st\Middleware\OpenApiValidation\Exception\PathNotFoundException;
 use Illuminate\Http\Request;
 use Illuminate\Routing\Route;
 
@@ -31,6 +32,11 @@ test('route lookup validates path parameters under their spec names', function (
     expect($response->getStatusCode())->toBe(400);
     expect(json($response)['errors'][0])->toMatchArray(['name' => 'bar', 'in' => 'path']);
 });
+
+test('route not in the spec is not found, even when uri matching would find a path', function () {
+    // URI matching strips /api/v2 and would match /path/{foo}/path/{bar}
+    handleRoutedRequest('api/v2/path/{a}/path/{b}', '/api/v2/path/100/path/string');
+})->throws(PathNotFoundException::class);
 
 test('route lookup falls back to uri matching for routes outside the prefix', function () {
     $response = handleRoutedRequest('v2/path/{a}/path/{b}', '/v2/path/100/path/string');

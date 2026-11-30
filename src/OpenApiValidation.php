@@ -107,8 +107,10 @@ class OpenApiValidation
     {
         $method         = mb_strtolower($request->getMethod());
         $pathParameters = [];
-        $path           = $this->getPathFromRoute($request, $method, $pathParameters)
-            ?? $this->openapi->getPathFromUri($request->getRequestUri(), $method, $pathParameters);
+        $routeUri       = $this->getRouteUriWithoutPrefix($request);
+        $path           = null !== $routeUri
+            ? $this->getPathFromRoute($request->route(), $routeUri, $method, $pathParameters)
+            : $this->openapi->getPathFromUri($request->getRequestUri(), $method, $pathParameters);
 
         // If cors preflight request, dont do anything
         if ('options' == $method && $request->hasHeader('Access-Control-Request-Method')) {
@@ -167,16 +169,12 @@ class OpenApiValidation
     }
 
     /**
-     * Resolve the OpenAPI path from the matched Laravel route instead of the request URI.
+     * The matched route's URI relative to the `routePrefix` option, e.g. `/products/{id}` for `api/products/{id}`.
      *
-     * OpenApiReader::getPathFromUri() parses every path template in the spec until one matches,
-     * whereas the matched route maps straight to its path through an index. Only active when the
-     * `routePrefix` option is set; returns null when the route has no counterpart in the spec,
-     * so the caller can fall back to getPathFromUri().
-     *
-     * @param array<string, string> $pathParameters Filled with the path parameter values, keyed by their name in the spec
+     * Returns null when the route lookup doesn't apply: the option isn't set, the request has no
+     * matched route, or the route is outside the prefix. Those requests use getPathFromUri() instead.
      */
-    private function getPathFromRoute(Request $request, string $method, array &$pathParameters): ?string
+    private function getRouteUriWithoutPrefix(Request $request): ?string
     {
         if (null === $this->options['routePrefix']) {
             return null;
@@ -196,7 +194,22 @@ class OpenApiValidation
             $uri = substr($uri, strlen($prefix));
         }
 
-        $path = $this->getRoutePathIndex()[$method][self::normalizePathTemplate('/' . ltrim($uri, '/'))] ?? null;
+        return '/' . ltrim($uri, '/');
+    }
+
+    /**
+     * Resolve the OpenAPI path from the matched Laravel route instead of the request URI.
+     *
+     * OpenApiReader::getPathFromUri() parses every path template in the spec until one matches,
+     * whereas the matched route maps straight to its path through an index. A route with no
+     * counterpart in the spec returns null rather than falling back to getPathFromUri(): the route
+     * already identifies the endpoint, so a URI scan could only find nothing or another endpoint's path.
+     *
+     * @param array<string, string> $pathParameters Filled with the path parameter values, keyed by their name in the spec
+     */
+    private function getPathFromRoute(Route $route, string $routeUri, string $method, array &$pathParameters): ?string
+    {
+        $path = $this->getRoutePathIndex()[$method][self::normalizePathTemplate($routeUri)] ?? null;
         if (null === $path) {
             return null;
         }
