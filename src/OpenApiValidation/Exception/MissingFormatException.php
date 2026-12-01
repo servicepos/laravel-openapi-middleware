@@ -21,7 +21,7 @@ class MissingFormatException extends RuntimeException
      * @param string         $format
      * @param Throwable|null $previous
      */
-    public function __construct(string $type, string $format, Throwable $previous = null)
+    public function __construct(string $type, string $format, ?Throwable $previous = null)
     {
         $this->type   = $type;
         $this->format = $format;
