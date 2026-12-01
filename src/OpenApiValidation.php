@@ -194,6 +194,13 @@ class OpenApiValidation
             $uri = substr($uri, strlen($prefix));
         }
 
+        // An optional parameter the request left out isn't part of the path, so drop its segment
+        $uri = preg_replace_callback(
+            '#/?\{([^}?]+)\?\}#',
+            fn (array $match): string => null === $route->originalParameter($match[1]) ? '' : '/{' . $match[1] . '}',
+            $uri
+        );
+
         return '/' . ltrim($uri, '/');
     }
 
