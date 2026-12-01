@@ -43,3 +43,12 @@ test('route lookup falls back to uri matching for routes outside the prefix', fu
 
     expect($response->getStatusCode())->toBe(400);
 });
+
+test('route lookup leaves out optional parameters the request did not fill', function () {
+    expect(handleRoutedRequest('api/path/{a}/{b?}', '/api/path/aaa')->getStatusCode())->toBe(200);
+
+    $response = handleRoutedRequest('api/path/{a}/{b?}', '/api/path/ccc');
+
+    expect($response->getStatusCode())->toBe(400);
+    expect(json($response)['errors'][0])->toMatchArray(['name' => 'foo', 'in' => 'path']);
+});
