@@ -21,7 +21,7 @@ class PathNotFoundException extends InvalidArgumentException
      * @param string         $path
      * @param Throwable|null $previous
      */
-    public function __construct(string $method, string $path, Throwable $previous = null)
+    public function __construct(string $method, string $path, ?Throwable $previous = null)
     {
         $this->method = mb_strtoupper($method);
         $this->path   = $path;

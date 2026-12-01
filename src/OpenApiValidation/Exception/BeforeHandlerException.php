@@ -17,7 +17,7 @@ class BeforeHandlerException extends UnexpectedValueException
      * @param string         $type
      * @param Throwable|null $previous
      */
-    public function __construct(string $type, Throwable $previous = null)
+    public function __construct(string $type, ?Throwable $previous = null)
     {
         $this->type = $type;
         parent::__construct(sprintf("Return value of 'beforeHandler' should be 'ServerRequestInterface', not '%s'", $type), 0, $previous);

@@ -17,7 +17,7 @@ class InvalidOptionException extends InvalidArgumentException
      * @param string         $option
      * @param Throwable|null $previous
      */
-    public function __construct(string $option, Throwable $previous = null)
+    public function __construct(string $option, ?Throwable $previous = null)
     {
         $this->option = $option;
         parent::__construct(sprintf("The option '%s' is invalid", $option), 0, $previous);

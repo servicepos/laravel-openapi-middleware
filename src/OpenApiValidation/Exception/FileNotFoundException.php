@@ -17,7 +17,7 @@ class FileNotFoundException extends RuntimeException
      * @param string         $filename
      * @param Throwable|null $previous
      */
-    public function __construct(string $filename, Throwable $previous = null)
+    public function __construct(string $filename, ?Throwable $previous = null)
     {
         $this->filename = $filename;
         parent::__construct(sprintf("The file '%s' was not found", $filename), 0, $previous);

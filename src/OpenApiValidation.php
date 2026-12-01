@@ -16,6 +16,7 @@ use HKarlstrom\OpenApiReader\OpenApiReader;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
+use Illuminate\Routing\Route;
 use Opis\JsonSchema\Errors\ValidationError;
 use Opis\JsonSchema\Resolvers\FormatResolver;
 use Opis\JsonSchema\Validator;
@@ -40,12 +41,18 @@ class OpenApiValidation
         'validateResponseHeaders'    => false,
         'strictEmptyArrayValidation' => false,
         'validateSecurity'           => null,
+        'routePrefix'                => null,
     ];
 
     /** @var Validator */
     private $validator;
     /** @var FormatResolver */
     private $formatResolver;
+
+    /** @var array<string, array>|null Raw path items keyed by path, when the schema was given as an array */
+    private ?array $rawPaths;
+    /** @var array<string, array<string, string>>|null Spec paths keyed by method and normalized path template */
+    private ?array $routePathIndex = null;
 
     /** @var array<string, \stdClass> Schema object cache keyed by md5 of raw schema */
     private static array $jsonSchemaObjectCache = [];
@@ -63,8 +70,9 @@ class OpenApiValidation
         if (is_string($schema) && ! file_exists($schema)) {
             throw new FileNotFoundException($schema);
         }
-        $this->openapi = new OpenApiReader($schema);
-        $allOptions    = array_keys($this->options);
+        $this->openapi  = new OpenApiReader($schema);
+        $this->rawPaths = is_array($schema) ? ($schema['paths'] ?? []) : null;
+        $allOptions     = array_keys($this->options);
 
         foreach ($options as $option => $value) {
             if (in_array($option, $allOptions)) {
@@ -99,7 +107,10 @@ class OpenApiValidation
     {
         $method         = mb_strtolower($request->getMethod());
         $pathParameters = [];
-        $path           = $this->openapi->getPathFromUri($request->getRequestUri(), $method, $pathParameters);
+        $routeUri       = $this->getRouteUriWithoutPrefix($request);
+        $path           = null !== $routeUri
+            ? $this->getPathFromRoute($request->route(), $routeUri, $method, $pathParameters)
+            : $this->openapi->getPathFromUri($request->getRequestUri(), $method, $pathParameters);
 
         // If cors preflight request, dont do anything
         if ('options' == $method && $request->hasHeader('Access-Control-Request-Method')) {
@@ -155,6 +166,93 @@ class OpenApiValidation
         }
 
         return $response;
+    }
+
+    /**
+     * The matched route's URI relative to the `routePrefix` option, e.g. `/products/{id}` for `api/products/{id}`.
+     *
+     * Returns null when the route lookup doesn't apply: the option isn't set, the request has no
+     * matched route, or the route is outside the prefix. Those requests use getPathFromUri() instead.
+     */
+    private function getRouteUriWithoutPrefix(Request $request): ?string
+    {
+        if (null === $this->options['routePrefix']) {
+            return null;
+        }
+
+        $route = $request->route();
+        if (! $route instanceof Route) {
+            return null;
+        }
+
+        $prefix = trim($this->options['routePrefix'], '/');
+        $uri    = trim($route->uri(), '/');
+        if ('' !== $prefix) {
+            if ($uri !== $prefix && ! str_starts_with($uri, $prefix . '/')) {
+                return null;
+            }
+            $uri = substr($uri, strlen($prefix));
+        }
+
+        return '/' . ltrim($uri, '/');
+    }
+
+    /**
+     * Resolve the OpenAPI path from the matched Laravel route instead of the request URI.
+     *
+     * OpenApiReader::getPathFromUri() parses every path template in the spec until one matches,
+     * whereas the matched route maps straight to its path through an index. A route with no
+     * counterpart in the spec returns null rather than falling back to getPathFromUri(): the route
+     * already identifies the endpoint, so a URI scan could only find nothing or another endpoint's path.
+     *
+     * @param array<string, string> $pathParameters Filled with the path parameter values, keyed by their name in the spec
+     */
+    private function getPathFromRoute(Route $route, string $routeUri, string $method, array &$pathParameters): ?string
+    {
+        $path = $this->getRoutePathIndex()[$method][self::normalizePathTemplate($routeUri)] ?? null;
+        if (null === $path) {
+            return null;
+        }
+
+        // The route and the spec may name their placeholders differently, so pair them by position
+        preg_match_all('/\{([^}]+)\}/', $path, $specNames);
+        foreach ($route->parameterNames() as $position => $name) {
+            $value = $route->originalParameter($name);
+            if (isset($specNames[1][$position]) && null !== $value) {
+                $pathParameters[$specNames[1][$position]] = $value;
+            }
+        }
+
+        return $path;
+    }
+
+    /**
+     * @return array<string, array<string, string>> Spec paths keyed by method and normalized path template
+     */
+    private function getRoutePathIndex(): array
+    {
+        if (null !== $this->routePathIndex) {
+            return $this->routePathIndex;
+        }
+
+        // Read the raw paths when possible; OpenApiReader::getPaths() resolves every $ref in the spec
+        $this->routePathIndex = [];
+        foreach ($this->rawPaths ?? $this->openapi->getPaths() as $path => $pathItem) {
+            $normalizedPath = self::normalizePathTemplate($path);
+            foreach (array_keys($pathItem) as $method) {
+                $this->routePathIndex[$method][$normalizedPath] ??= $path;
+            }
+        }
+
+        return $this->routePathIndex;
+    }
+
+    /**
+     * Strip placeholder names, so `/products/{id}` and `/products/{productId?}` both become `/products/{}`.
+     */
+    private static function normalizePathTemplate(string $path): string
+    {
+        return preg_replace('/\{[^}]+\}/', '{}', $path);
     }
 
     public function validateSecurity(string $path, string $method, Request $request)
