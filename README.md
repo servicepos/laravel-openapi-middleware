@@ -28,9 +28,11 @@ Install the package with [Composer](https://getcomposer.org/download):
 composer require c1st/laravel-openapi-middleware
 ```
 
-### Prebuilt extension (Elastic Beanstalk, Amazon Linux 2023)
+### Prebuilt extension (Elastic Beanstalk, Amazon Linux 2023, macOS)
 
-Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023, x86_64 and aarch64, in the package's `extension/` folder, so the server compiles nothing. As root, this copies the one that matches the running PHP into its `extension_dir` and enables it:
+Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023 (x86_64 and aarch64) and on macOS with Apple silicon (arm64, for Homebrew's `php`), in the package's `extension/` folder, so nothing compiles it. On a Mac with Homebrew PHP, `--install` needs no root; restart PHP afterwards (`brew services restart php`).
+
+On a server, as root, this copies the one that matches the running PHP into its `extension_dir` and enables it:
 ```shell
 php vendor/bin/openapi-validation-extension --install
 ```
@@ -55,10 +57,11 @@ The PHP that runs it must be able to load extensions: the static PHP builds of L
 
 ### Releasing
 
-The [Release workflow](.github/workflows/release.yml) builds and tests the extension in Amazon Linux 2023 and tags a commit that carries the binaries. Start it with a build tag on the commit to release; the release tag drops the `build/` prefix, and a version with a hyphen becomes a pre-release (a Composer beta):
+The [Release workflow](.github/workflows/release.yml) builds and tests the extension in Amazon Linux 2023 and on macOS, and tags a commit that carries the binaries. Start it with a build tag on the commit to release; the release tag drops the `build/` prefix, and a version with a hyphen becomes a pre-release (a Composer beta):
 ```shell
 git tag build/v3.0.0-beta.1 && git push origin build/v3.0.0-beta.1
 ```
+Pull requests that change the extension or the build run the same builds and tests without releasing.
 
 ### Development
 

@@ -1,0 +1,4 @@
+# PHP's symbols are only there once PHP loads the extension: macOS's linker must leave them
+# unresolved (Linux does by default).
+[target.'cfg(target_os = "macos")']
+rustflags = ["-C", "link-arg=-Wl,-undefined,dynamic_lookup"]

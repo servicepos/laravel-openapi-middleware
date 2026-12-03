@@ -6,21 +6,26 @@
  *
  *   openapi-validation-extension            prints the path of the matching file
  *   openapi-validation-extension --install  copies it into PHP's extension_dir and enables it with an
- *                                           ini file in PHP's scan directory (run as root, then
- *                                           restart PHP-FPM)
+ *                                           ini file in PHP's scan directory (as root on a server,
+ *                                           then restart PHP-FPM)
+ *
+ * Releases carry builds for Amazon Linux 2023 (x86_64, aarch64) and macOS on Apple silicon (arm64,
+ * for Homebrew's PHP).
  */
 
+$platform = ['Linux' => 'linux-gnu', 'Darwin' => 'darwin'][PHP_OS_FAMILY] ?? strtolower(PHP_OS_FAMILY);
 $name = sprintf(
-    'openapi_validation-php%d.%d-%s-%s-linux-gnu.so',
+    'openapi_validation-php%d.%d-%s-%s-%s.so',
     PHP_MAJOR_VERSION,
     PHP_MINOR_VERSION,
     PHP_ZTS ? 'zts' : 'nts',
-    php_uname('m')
+    php_uname('m'),
+    $platform
 );
 $dir = dirname(__DIR__) . '/extension';
 $source = "$dir/$name";
 
-if (PHP_OS_FAMILY !== 'Linux' || ! is_file($source)) {
+if (! is_file($source)) {
     $available = array_map('basename', glob("$dir/*.so") ?: []);
     fwrite(STDERR, "No prebuilt openapi_validation extension for this PHP ($name).\n"
         . ($available ? 'Available: ' . implode(', ', $available) . "\n" : "This copy of the package has none: only release tags carry them.\n")
