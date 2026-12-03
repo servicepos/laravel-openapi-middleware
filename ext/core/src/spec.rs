@@ -1,6 +1,7 @@
 //! The OpenAPI document: loading, `$ref` resolution and lookups, as `hkarlstrom/openapi-reader`
 //! did them.
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -11,13 +12,28 @@ use serde_json::{Map, Value};
 /// The HTTP methods a path item can hold.
 pub const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 
-/// A loaded OpenAPI document, with every resolvable `$ref` replaced by what it points to.
+/// A loaded OpenAPI document. Every resolvable `$ref` reads as what it points to.
 ///
+/// References are resolved lazily, one second-level entry (such as one path item or
+/// `components/schemas`) at a time, so a request only pays for the part of the document it uses.
 /// A `$ref` that points back into itself (a recursive schema) is kept, and the validator resolves
 /// it when it reaches it.
 #[derive(Debug, Clone)]
 pub struct Document {
-    root: Value,
+    raw: Value,
+    sections: IndexMap<String, Section>,
+    /// Resolved `$ref` targets, by pointer, shared by all entries.
+    targets: RefCell<HashMap<String, Value>>,
+}
+
+#[derive(Debug, Clone)]
+enum Section {
+    /// A top-level object: each entry resolves on its own, the whole only when asked for.
+    Map {
+        entries: IndexMap<String, OnceCell<Value>>,
+        whole: OnceCell<Value>,
+    },
+    Leaf(OnceCell<Value>),
 }
 
 impl Document {
@@ -49,28 +65,63 @@ impl Document {
     }
 
     pub fn from_value(raw: Value) -> Self {
-        let mut resolver = Resolver {
-            raw: &raw,
-            cache: HashMap::new(),
-            stack: Vec::new(),
+        let sections = match &raw {
+            Value::Object(root) => root
+                .iter()
+                .map(|(key, value)| {
+                    let section = match value {
+                        Value::Object(map) => Section::Map {
+                            entries: map.keys().map(|k| (k.clone(), OnceCell::new())).collect(),
+                            whole: OnceCell::new(),
+                        },
+                        _ => Section::Leaf(OnceCell::new()),
+                    };
+                    (key.clone(), section)
+                })
+                .collect(),
+            _ => IndexMap::new(),
         };
-        let root = resolver.extend(&raw);
-        Self { root }
+        Self {
+            raw,
+            sections,
+            targets: RefCell::default(),
+        }
     }
 
-    pub fn root(&self) -> &Value {
-        &self.root
+    fn resolve(&self, raw: &Value) -> Value {
+        let mut targets = self.targets.borrow_mut();
+        Resolver {
+            raw: &self.raw,
+            cache: &mut targets,
+            stack: Vec::new(),
+        }
+        .extend(raw)
     }
 
     /// Looks a JSON pointer such as `#/components/schemas/Pet` up in the resolved document.
     pub fn pointer(&self, pointer: &str) -> Option<&Value> {
-        lookup(&self.root, pointer)
+        let keys = pointer_keys(pointer);
+        self.get(&keys.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// Navigates object keys; `None` for missing keys and `null` values (PHP's `isset`).
     pub fn get(&self, keys: &[&str]) -> Option<&Value> {
-        let mut node = &self.root;
-        for key in keys {
+        let (first, rest) = keys.split_first()?;
+        let raw_section = self.raw.get(*first)?;
+        let (mut node, rest) = match self.sections.get(*first)? {
+            Section::Leaf(cell) => (cell.get_or_init(|| self.resolve(raw_section)), rest),
+            Section::Map { entries, whole } => match rest.split_first() {
+                None => (whole.get_or_init(|| self.resolve(raw_section)), rest),
+                Some((second, rest)) => {
+                    let raw_entry = raw_section.get(*second)?;
+                    (entries.get(*second)?.get_or_init(|| self.resolve(raw_entry)), rest)
+                }
+            },
+        };
+        if node.is_null() {
+            return None;
+        }
+        for key in rest {
             node = match node {
                 Value::Object(map) => map.get(*key)?,
                 Value::Array(list) => list.get(key.parse::<usize>().ok()?)?,
@@ -83,8 +134,21 @@ impl Document {
         Some(node)
     }
 
-    pub fn paths(&self) -> Option<&Map<String, Value>> {
-        self.root.get("paths").and_then(Value::as_object)
+    /// The spec's paths with each path item's own keys (its methods). A path item that is a
+    /// `$ref` is resolved; others are read as they are, as resolving does not change their keys.
+    fn path_items(&self) -> impl Iterator<Item = (&String, &Value)> {
+        self.raw
+            .get("paths")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(path, raw)| {
+                let item = match raw.get("$ref") {
+                    Some(_) => self.get(&["paths", path]).unwrap_or(&Value::Null),
+                    None => raw,
+                };
+                (path, item)
+            })
     }
 
     pub fn operation(&self, path: &str, method: &str) -> Option<&Value> {
@@ -147,7 +211,7 @@ impl Document {
     }
 
     fn match_path(&self, uri: &str, method: &str) -> Option<(String, IndexMap<String, Value>)> {
-        for (path, item) in self.paths()? {
+        for (path, item) in self.path_items() {
             if item.get(method).is_none_or(Value::is_null) {
                 continue;
             }
@@ -164,7 +228,7 @@ impl Document {
     /// Spec paths keyed by method and by the path with its placeholder names removed.
     pub fn route_index(&self) -> HashMap<String, HashMap<String, String>> {
         let mut index: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for (path, item) in self.paths().into_iter().flatten() {
+        for (path, item) in self.path_items() {
             let normalized = normalize_path_template(path);
             for method in item.as_object().into_iter().flat_map(|m| m.keys()) {
                 index
@@ -346,7 +410,7 @@ fn lookup<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
 
 struct Resolver<'a> {
     raw: &'a Value,
-    cache: HashMap<String, Value>,
+    cache: &'a mut HashMap<String, Value>,
     stack: Vec<String>,
 }
 
@@ -440,15 +504,15 @@ fn yaml_to_json(v: serde_yaml::Value) -> Value {
 
 /// Formats registered by the host, by type and name.
 #[derive(Debug, Default)]
-pub struct FormatSet(HashSet<(String, String)>);
+pub struct FormatSet(HashMap<String, HashSet<String>>);
 
 impl FormatSet {
     pub fn insert(&mut self, ty: &str, name: &str) {
-        self.0.insert((ty.to_string(), name.to_string()));
+        self.0.entry(ty.to_string()).or_default().insert(name.to_string());
     }
 
     pub fn contains(&self, ty: &str, name: &str) -> bool {
-        self.0.contains(&(ty.to_string(), name.to_string()))
+        self.0.get(ty).is_some_and(|names| names.contains(name))
     }
 }
 

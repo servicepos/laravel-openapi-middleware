@@ -14,6 +14,9 @@ use crate::spec::{normalize_path_template, template_names, Document, FormatSet, 
 use crate::validator::{self, Env, Failure};
 use crate::{formats as builtin, Abort, ErrorMap, FormatHost};
 
+/// The `(type, format)` pairs a schema uses.
+type FormatList = Vec<(String, String)>;
+
 /// Options of the middleware that change how validation works.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Options {
@@ -35,6 +38,8 @@ pub struct Spec {
     regexes: Rc<RefCell<HashMap<String, Rc<fancy_regex::Regex>>>>,
     /// Schemas converted to JSON Schema, by where they are in the document.
     converted: Rc<RefCell<HashMap<String, Rc<Value>>>>,
+    /// The `(type, format)` pairs each cached schema uses, by the same key.
+    format_lists: Rc<RefCell<HashMap<String, Rc<FormatList>>>>,
     route_index: Rc<OnceCell<HashMap<String, HashMap<String, String>>>>,
 }
 
@@ -157,6 +162,7 @@ impl Spec {
             host_formats: RefCell::default(),
             regexes: Rc::default(),
             converted: Rc::default(),
+            format_lists: Rc::default(),
             route_index: Rc::default(),
         }
     }
@@ -168,6 +174,7 @@ impl Spec {
             host_formats: RefCell::default(),
             regexes: self.regexes.clone(),
             converted: self.converted.clone(),
+            format_lists: self.format_lists.clone(),
             route_index: self.route_index.clone(),
         }
     }
@@ -271,13 +278,14 @@ impl Spec {
         strip: bool,
         strict: bool,
     ) -> Result<Vec<ErrorMap>, Abort> {
-        let source = if strip {
-            set_additional_properties(schema, false)
-        } else {
-            schema.clone()
-        };
-        for (ty, format) in formats(&source) {
-            self.ensure_format(host, &ty, &format)?;
+        let list = self.format_lists.borrow().get(key).cloned();
+        let list = list.unwrap_or_else(|| {
+            let list = Rc::new(formats(schema));
+            self.format_lists.borrow_mut().insert(key.to_string(), list.clone());
+            list
+        });
+        for (ty, format) in list.iter() {
+            self.ensure_format(host, ty, format)?;
         }
         let converted = self.converted(key, schema, strip);
         let ctx = Ctx { spec: self, host };
@@ -519,9 +527,9 @@ impl Spec {
                 body: None,
             });
         }
-        let schema = schema.cloned().unwrap_or(Value::Null);
+        let schema = schema.unwrap_or(&Value::Null);
         let key = format!("response:{path}:{method}:{status}:{media_type}");
-        let errors = self.validate_json(host, &key, &schema, &data, options.strip_response, options.strict_empty_array)?;
+        let errors = self.validate_json(host, &key, schema, &data, options.strip_response, options.strict_empty_array)?;
         if !options.strip_response {
             return Ok(ResponseBodyResult { errors, body: None });
         }

@@ -5,7 +5,7 @@ ARG PHP_VERSION=8.4
 FROM php:${PHP_VERSION}-cli
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends clang libclang-dev git unzip curl ca-certificates \
+    && apt-get install -y --no-install-recommends clang libclang-dev git unzip curl ca-certificates python3 \
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH

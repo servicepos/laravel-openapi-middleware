@@ -168,14 +168,34 @@ pub struct Spec {
     inner: ops::Spec,
 }
 
+type FileStamp = Option<(Option<std::time::SystemTime>, u64)>;
+
+thread_local! {
+    /// Specs loaded from files, by path, with the file's modification time and size.
+    static SPECS: std::cell::RefCell<std::collections::HashMap<String, (FileStamp, ops::Spec)>> = std::cell::RefCell::default();
+}
+
 #[php_impl]
 impl Spec {
     /// Loads a `.json`, `.yaml` or `.yml` file.
+    ///
+    /// Loaded files stay cached in the PHP process (an FPM worker keeps them across requests)
+    /// until the file's modification time or size changes. Each call returns a fork of the cached
+    /// spec, so formats registered on one never reach another.
     pub fn from_file(path: String) -> PhpResult<Self> {
-        let doc = Document::from_file(&path).map_err(PhpException::from)?;
-        Ok(Self {
-            inner: ops::Spec::new(doc),
-        })
+        let stamp = std::fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
+        if let Some(spec) = SPECS.with_borrow(|specs| {
+            specs
+                .get(&path)
+                .filter(|(s, _)| stamp.is_some() && *s == stamp)
+                .map(|(_, spec)| spec.fork())
+        }) {
+            return Ok(Self { inner: spec });
+        }
+        let spec = ops::Spec::new(Document::from_file(&path).map_err(PhpException::from)?);
+        let inner = spec.fork();
+        SPECS.with_borrow_mut(|specs| specs.insert(path, (stamp, spec)));
+        Ok(Self { inner })
     }
 
     /// Loads a document given as an array.

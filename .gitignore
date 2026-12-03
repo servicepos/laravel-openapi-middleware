@@ -4,3 +4,7 @@ composer.phar
 /vendor/
 .idea/
 /ext/target/
+/bench/.work/
+bench/results/results.json
+bench/results/results.md
+bench/results/results.svg

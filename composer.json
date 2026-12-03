@@ -48,6 +48,10 @@
     "scripts": {
         "build-ext": "cargo build --release --manifest-path ext/Cargo.toml",
         "analyse": "./vendor/bin/phpstan analyse -l 4 -c phpstan.neon src",
-        "test": "./vendor/bin/pest"
+        "test": "./vendor/bin/pest",
+        "bench": [
+            "Composer\\Config::disableProcessTimeout",
+            "bench/run.sh"
+        ]
     }
 }

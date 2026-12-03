@@ -46,9 +46,6 @@ class OpenApiValidation
         'routePrefix'                => null,
     ];
 
-    /** @var array<string, Spec> Loaded documents keyed by file path and modification time */
-    private static array $specs = [];
-
     /**
      * @param string|array $schema
      * @param array        $options
@@ -61,7 +58,7 @@ class OpenApiValidation
         if (is_string($schema) && ! file_exists($schema)) {
             throw new FileNotFoundException($schema);
         }
-        $this->spec = is_array($schema) ? Spec::fromArray($schema) : self::loadFile($schema);
+        $this->spec = is_array($schema) ? Spec::fromArray($schema) : Spec::fromFile($schema); // cached by the extension for the life of the process
         $allOptions = array_keys($this->options);
 
         foreach ($options as $option => $value) {
@@ -78,14 +75,6 @@ class OpenApiValidation
     /**
      * A document is parsed once per file and process; each middleware gets its own formats.
      */
-    private static function loadFile(string $file): Spec
-    {
-        $key = $file . '|' . filemtime($file);
-        self::$specs[$key] ??= Spec::fromFile($file);
-
-        return self::$specs[$key]->fork();
-    }
-
     /**
      * Adds a validator for a format.
      *

@@ -16,6 +16,8 @@ All testing has been done using Laravel Framework. The tests are done with a ope
 
 Loading the document, matching paths and validating data happen in a PHP extension written in Rust with [ext-php-rs](https://github.com/extphprs/ext-php-rs) (in [`ext/`](ext)). The middleware class connects it to Laravel's requests and responses.
 
+A spec file is parsed once per PHP process (each PHP-FPM worker, or an Octane server) and kept in memory; a change to the file is picked up by its modification time. `$ref`s are resolved as requests reach the paths that use them.
+
 
 ## Installation
 
@@ -184,6 +186,19 @@ or
     "format":"between(10, 20)"
 }
 ```
+
+## Benchmark
+
+`bench/` times the middleware on every operation of the [Customers 1st API spec](https://api-docs.c1st.com/spec.json), with requests and responses generated from its schemas, against the last pure-PHP version (`bc028db`, on opis/json-schema). Each request is validated in full, response included. "FPM" builds the middleware for each request, as PHP-FPM does; "Octane" reuses one instance.
+
+![Benchmark results](bench/results/results.svg)
+
+The numbers are in [bench/results/results.md](bench/results/results.md). To run it again:
+```shell
+docker build -t openapi-validation-dev .
+docker run --rm -v "$PWD":/app openapi-validation-dev composer bench
+```
+`SPEC` (a URL or a path) and `BASELINE` (a git revision) change what it runs against.
 
 ## License
 
