@@ -1,18 +1,21 @@
 name: Release
 
-# Builds the extension for the Elastic Beanstalk PHP platform (Amazon Linux 2023) and releases a
-# tag whose commit carries the binaries in extension/, so that `composer install` brings them along
-# and servers never compile anything.
+# Builds the extension for the Elastic Beanstalk PHP platform (Amazon Linux 2023) and for macOS on
+# Apple silicon, and releases a tag whose commit carries the binaries in extension/, so that
+# `composer install` brings them along and nothing has to compile them.
 #
 # Start it by pushing a build tag from the commit to release:
 #   git tag build/v3.0.0-beta.1 && git push origin build/v3.0.0-beta.1
 # or, once this workflow is on the default branch, from the Actions tab (Run workflow).
 # The release tag is the version without "build/". A version with a hyphen, such as
 # 3.0.0-beta.1, becomes a GitHub pre-release and a Composer beta.
+# Pull requests that touch the extension or the build run the builds and tests only.
 
 on:
   push:
     tags: [ "build/v*" ]
+  pull_request:
+    paths: [ "ext/**", "release/**", ".cargo/**", ".github/workflows/release.yml" ]
   workflow_dispatch:
     inputs:
       version:
@@ -35,7 +38,9 @@ jobs:
       env:
         INPUT: ${{ inputs.version }}
       run: |
-        if [ "$GITHUB_EVENT_NAME" = push ]; then
+        if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+          tag=v0.0.0-dry-run
+        elif [ "$GITHUB_EVENT_NAME" = push ]; then
           tag="${GITHUB_REF_NAME#build/}"
         else
           tag="v${INPUT#v}"
@@ -70,8 +75,40 @@ jobs:
         path: extension/*.so
         if-no-files-found: error
 
+  build-macos:
+    needs: version
+    runs-on: macos-15
+    steps:
+    - uses: actions/checkout@v5
+
+    - uses: shivammathur/setup-php@v2
+      with:
+        php-version: ${{ env.PHP_VERSION }}
+        coverage: none
+
+    - uses: dtolnay/rust-toolchain@stable
+
+    - name: Build and test
+      env:
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+      run: |
+        cargo build --release --manifest-path ext/Cargo.toml
+        name="openapi_validation-php$PHP_VERSION-nts-$(uname -m)-darwin.so"
+        mkdir -p extension
+        cp ext/target/release/libopenapi_validation.dylib "extension/$name"
+        # The dev dependencies (Pest 2) predate PHP 8.5 in their constraints, but run on it
+        composer install --no-progress --no-interaction --ignore-platform-req=php
+        php -d "extension=$PWD/extension/$name" vendor/bin/pest
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: extension-macos
+        path: extension/*.so
+        if-no-files-found: error
+
   release:
-    needs: [ version, build ]
+    if: github.event_name != 'pull_request'
+    needs: [ version, build, build-macos ]
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.version.outputs.tag }}
@@ -94,7 +131,7 @@ jobs:
         git config user.name "github-actions[bot]"
         git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
         git add --force extension/*.so
-        git commit --quiet -m "Release $TAG with prebuilt extensions for PHP $PHP_VERSION on Amazon Linux 2023"
+        git commit --quiet -m "Release $TAG with prebuilt extensions for PHP $PHP_VERSION"
         git tag "$TAG"
         git push origin "refs/tags/$TAG"
 
@@ -103,7 +140,7 @@ jobs:
         prerelease=
         case "$TAG" in *-*) prerelease=--prerelease ;; esac
         gh release create "$TAG" extension/*.so $prerelease --verify-tag --title "$TAG" --notes \
-          "Prebuilt openapi_validation extension for PHP $PHP_VERSION (NTS) on Amazon Linux 2023, x86_64 and aarch64. Composer installs it with the package: run \`vendor/bin/openapi-validation-extension --install\` as root and restart PHP-FPM."
+          "Prebuilt openapi_validation extension for PHP $PHP_VERSION (NTS) on Amazon Linux 2023 (x86_64, aarch64) and macOS on Apple silicon (arm64, Homebrew PHP). Composer installs it with the package: run \`vendor/bin/openapi-validation-extension --install\` (as root on a server, then restart PHP-FPM)."
 
     - name: Remove the build tag
       if: github.event_name == 'push'
