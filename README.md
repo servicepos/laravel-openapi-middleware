@@ -14,12 +14,30 @@ This middleware is specifically designed for [Laravel](https://laravel.com/) app
 
 All testing has been done using Laravel Framework. The tests are done with a openapi.json file that is valid according to [Swagger/OpenAPI CLI](https://www.npmjs.com/package/swagger-cli)
 
+Loading the document, matching paths and validating data happen in a PHP extension written in Rust with [ext-php-rs](https://github.com/extphprs/ext-php-rs) (in [`ext/`](ext)). The middleware class connects it to Laravel's requests and responses.
+
 
 ## Installation
 
-It's recommended that you use [Composer](https://getcomposer.org/download) to install.
+The middleware needs the `openapi_validation` extension. Build it with a [Rust toolchain](https://rustup.rs), the PHP development files (`php-config`, e.g. the `php-dev` package) and libclang:
+```shell
+cargo build --release --manifest-path ext/Cargo.toml
+```
+Then load `ext/target/release/libopenapi_validation.so` (`.dylib` on macOS) in php.ini:
+```ini
+extension=/path/to/libopenapi_validation.so
+```
+The PHP that runs it must be able to load extensions: the static PHP builds of Laravel Herd cannot. Without the extension, the middleware throws an `ExtensionNotLoadedException`.
+
+Then install the package with [Composer](https://getcomposer.org/download):
 ```shell
 composer require c1st/laravel-openapi-middleware
+```
+
+To work on the package without a local PHP toolchain, use the Docker image in the repository:
+```shell
+docker build -t openapi-validation-dev .
+docker run --rm -v "$PWD":/app -w /app openapi-validation-dev sh -c 'composer build-ext && composer install && composer test'
 ```
 
 Use [Swagger/OpenAPI CLI](https://www.npmjs.com/package/swagger-cli) to validate openapi.json/openapi.yaml file, as the middleware assumes it to be valid.
@@ -121,8 +139,10 @@ There are two ways to validate formats not defined in the [OAS](https://swagger.
 
 #### Custom validator
 
+A format validator is an object with a `validate($data): bool` method, such as a `C1st\Middleware\OpenApiValidation\Formats\Format` (an `Opis\JsonSchema\Format` works too), or a callable:
+
 ```php
-class MyOwnFormat implements Opis\JsonSchema\Format {
+class MyOwnFormat implements C1st\Middleware\OpenApiValidation\Formats\Format {
     public function validate($data) : bool
     {
         // Validate data
@@ -132,9 +152,11 @@ class MyOwnFormat implements Opis\JsonSchema\Format {
 }
 
 $mw = new C1st\Middleware\OpenApiValidation('/path/to/openapi.json');
-$mw->addFormat('string','my-own-format',new MyOwnFormat());
-$app->add($mw);
+$mw->addFormat('string', 'my-own-format', new MyOwnFormat());
+$mw->addFormat('string', 'even-length', fn ($data) => strlen($data) % 2 === 0);
 ```
+
+The extension validates the formats of the OAS and JSON Schema specifications natively (`date`, `date-time`, `email`, `uuid`, `ipv4`, `uri`, ...). `email`, `hostname` and the URI formats follow their RFCs closely, but are not PHP's `filter_var()` rules that opis/json-schema used, so rare edge cases can be judged differently.
 
 #### Respect Validation
 

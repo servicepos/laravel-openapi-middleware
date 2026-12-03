@@ -1,0 +1,15 @@
+[package]
+name = "openapi-validation-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "OpenAPI request/response validation without PHP bindings: spec loading, path matching and a JSON Schema validator compatible with opis/json-schema errors"
+publish = false
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+serde_yaml = "0.9"
+indexmap = "2"
+fancy-regex = "0.14"
+regex = "1"
+percent-encoding = "2"

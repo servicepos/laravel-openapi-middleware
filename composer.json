@@ -1,7 +1,7 @@
 {
     "name": "c1st/laravel-openapi-middleware",
     "type": "library",
-    "description": "Laravel OpenAPI Validation Middleware",
+    "description": "Laravel OpenAPI Validation Middleware, with its validation core in a Rust PHP extension",
     "keywords": [
         "openapi",
         "validation",
@@ -18,9 +18,7 @@
     "require": {
         "php": "^8.1",
         "ext-json": "*",
-        "ckr/arraymerger": "^2.0|^3.0",
-        "hkarlstrom/openapi-reader": "^0.5",
-        "opis/json-schema": "^2.3",
+        "ext-openapi_validation": "*",
         "respect/validation": "^1.1",
         "illuminate/http": "^9.0|^10.0|^11.0|^12.0|^13.0",
         "illuminate/support": "^9.0|^10.0|^11.0|^12.0|^13.0"
@@ -48,6 +46,7 @@
         }
     },
     "scripts": {
+        "build-ext": "cargo build --release --manifest-path ext/Cargo.toml",
         "analyse": "./vendor/bin/phpstan analyse -l 4 -c phpstan.neon src",
         "test": "./vendor/bin/pest"
     }

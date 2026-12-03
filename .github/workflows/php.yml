@@ -20,6 +20,31 @@ jobs:
     - uses: shivammathur/setup-php@v2
       with:
         php-version: '8.4'
+        tools: php-config
+
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy, rustfmt
+
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: ext
+
+    - name: Check Rust formatting and lints
+      working-directory: ext
+      run: |
+        cargo fmt --all --check
+        cargo clippy --workspace --all-targets -- -D warnings
+
+    - name: Run Rust tests
+      working-directory: ext
+      run: cargo test -p openapi-validation-core
+
+    - name: Build and enable the extension
+      run: |
+        cargo build --release --manifest-path ext/Cargo.toml
+        echo "extension=$GITHUB_WORKSPACE/ext/target/release/libopenapi_validation.so" | sudo tee -a "$(php -r 'echo php_ini_loaded_file();')"
+        php -m | grep openapi_validation
 
     - name: Validate composer.json and composer.lock
       run: composer validate --strict
@@ -35,9 +60,9 @@ jobs:
 
     - name: Install dependencies
       run: composer install --prefer-dist --no-progress
-      
+
     - name: Run static analyser
       run: composer analyse
-      
+
     - name: Run test suite
       run: composer test

@@ -9,7 +9,7 @@
  * @license   MIT
  */
 
-use Opis\JsonSchema\Format;
+use C1st\Middleware\OpenApiValidation\Formats\Format;
 
 class CustomFormat2 implements Format
 {

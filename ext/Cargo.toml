@@ -1,0 +1,22 @@
+[workspace]
+members = [".", "core"]
+
+[package]
+name = "openapi_validation"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PHP extension with the OpenAPI validation core of c1st/laravel-openapi-middleware"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ext-php-rs = "0.16"
+openapi-validation-core = { path = "core" }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
