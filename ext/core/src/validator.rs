@@ -10,6 +10,7 @@
 //! - Numbers without a fraction are integers. `exclusiveMinimum: true` turns `minimum` exclusive
 //!   (OpenAPI 3.0 style). Required properties with a `default` are not required.
 
+use std::cmp::Ordering;
 use std::rc::Rc;
 
 use serde_json::{json, Map, Value};
@@ -82,6 +83,21 @@ fn number(v: &Value, keyword: &str) -> Result<f64, Failure> {
         .ok_or_else(|| Failure::Schema(format!("{keyword} must contain a valid number")))
 }
 
+/// Orders two numbers, exactly when both are integers: as floats, integers above 2^53 lose
+/// precision. Anything else compares as a float.
+fn compare(a: &Value, b: &Value) -> Ordering {
+    fn integer(v: &Value) -> Option<i128> {
+        v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from))
+    }
+    match (integer(a), integer(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        _ => {
+            let (a, b) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
+            a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+        }
+    }
+}
+
 fn count(v: &Value, keyword: &str) -> Result<u64, Failure> {
     v.as_u64()
         .or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))
@@ -127,6 +143,8 @@ struct Keywords<'a> {
     any_of: Option<&'a Value>,
     const_: Option<&'a Value>,
     contains: Option<&'a Value>,
+    min_contains: Option<&'a Value>,
+    max_contains: Option<&'a Value>,
     dependent_required: Option<&'a Value>,
     else_: Option<&'a Value>,
     enum_: Option<&'a Value>,
@@ -168,6 +186,8 @@ impl<'a> Keywords<'a> {
                 "anyOf" => &mut k.any_of,
                 "const" => &mut k.const_,
                 "contains" => &mut k.contains,
+                "minContains" => &mut k.min_contains,
+                "maxContains" => &mut k.max_contains,
                 "dependentRequired" => &mut k.dependent_required,
                 "else" => &mut k.else_,
                 "enum" => &mut k.enum_,
@@ -367,32 +387,34 @@ impl Run<'_> {
     fn number(&mut self, s: &Keywords, data: &Value) -> Outcome {
         let x = data.as_f64().unwrap_or(0.0);
         if let Some(min) = s.minimum {
-            let m = number(min, "minimum")?;
+            number(min, "minimum")?;
             if s.exclusive_minimum == Some(&Value::Bool(true)) {
-                if x <= m {
+                if compare(data, min) != Ordering::Greater {
                     return Ok(Some(self.error("exclusiveMinimum", data, args(json!({"min": min})), Vec::new())));
                 }
-            } else if x < m {
+            } else if compare(data, min) == Ordering::Less {
                 return Ok(Some(self.error("minimum", data, args(json!({"min": min})), Vec::new())));
             }
         }
         if let Some(max) = s.maximum {
-            let m = number(max, "maximum")?;
+            number(max, "maximum")?;
             if s.exclusive_maximum == Some(&Value::Bool(true)) {
-                if x >= m {
+                if compare(data, max) != Ordering::Less {
                     return Ok(Some(self.error("exclusiveMaximum", data, args(json!({"max": max})), Vec::new())));
                 }
-            } else if x > m {
+            } else if compare(data, max) == Ordering::Greater {
                 return Ok(Some(self.error("maximum", data, args(json!({"max": max})), Vec::new())));
             }
         }
         if let Some(min) = s.exclusive_minimum.filter(|v| !v.is_boolean()) {
-            if x <= number(min, "exclusiveMinimum")? {
+            number(min, "exclusiveMinimum")?;
+            if compare(data, min) != Ordering::Greater {
                 return Ok(Some(self.error("exclusiveMinimum", data, args(json!({"min": min})), Vec::new())));
             }
         }
         if let Some(max) = s.exclusive_maximum.filter(|v| !v.is_boolean()) {
-            if x >= number(max, "exclusiveMaximum")? {
+            number(max, "exclusiveMaximum")?;
+            if compare(data, max) != Ordering::Less {
                 return Ok(Some(self.error("exclusiveMaximum", data, args(json!({"max": max})), Vec::new())));
             }
         }
@@ -448,18 +470,55 @@ impl Run<'_> {
             }
         }
         if let Some(contains) = s.contains {
-            let mut found = false;
+            let min = s.min_contains.map(|v| count(v, "minContains")).transpose()?;
+            let max = s.max_contains.map(|v| count(v, "maxContains")).transpose()?;
+            if let (Some(min), Some(max)) = (min, max) {
+                if max < min {
+                    return Err(Failure::Schema("maxContains must be greater than minContains".into()));
+                }
+            }
+            let total = items.len() as u64;
+            if min.is_some_and(|min| min > total) {
+                return Ok(Some(self.error(
+                    "minContains",
+                    data,
+                    args(json!({"min": min, "count": total})),
+                    Vec::new(),
+                )));
+            }
+            // Without bounds the first match is enough; with them every item counts
+            let enough = if min.is_none() && max.is_none() { 1 } else { u64::MAX };
+            let mut matched = 0;
             for (i, item) in items.iter().enumerate() {
                 self.path.push(json!(i));
                 let ok = self.matches(contains, item);
                 self.path.pop();
                 if ok? {
-                    found = true;
-                    break;
+                    matched += 1;
+                    if matched >= enough {
+                        break;
+                    }
                 }
             }
-            if !found {
-                return Ok(Some(self.error("contains", data, Map::new(), Vec::new())));
+            match min {
+                Some(min) if matched < min => {
+                    return Ok(Some(self.error(
+                        "minContains",
+                        data,
+                        args(json!({"min": min, "count": matched})),
+                        Vec::new(),
+                    )));
+                }
+                None if matched == 0 => return Ok(Some(self.error("contains", data, Map::new(), Vec::new()))),
+                _ => {}
+            }
+            if let Some(max) = max.filter(|max| matched > *max) {
+                return Ok(Some(self.error(
+                    "maxContains",
+                    data,
+                    args(json!({"max": max, "count": matched})),
+                    Vec::new(),
+                )));
             }
         }
         // `items` as a list is the pre-2020 form of `prefixItems`
@@ -862,5 +921,46 @@ mod tests {
             check(json!({"uniqueItems": true}), json!([1, 2, 1])).unwrap().args["indexes"],
             json!([0, 2])
         );
+    }
+
+    #[test]
+    fn contains_counts() {
+        let ints = |extra: Value| {
+            let mut schema = json!({"contains": {"type": "integer"}});
+            schema.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            schema
+        };
+        assert_eq!(check(ints(json!({})), json!(["a"])).unwrap().keyword, "contains");
+        assert!(check(ints(json!({})), json!(["a", 1])).is_none());
+        assert_eq!(check(ints(json!({"minContains": 2})), json!([1])).unwrap().keyword, "minContains");
+        assert_eq!(
+            check(ints(json!({"minContains": 2})), json!([1, "a", "b"])).unwrap().keyword,
+            "minContains"
+        );
+        assert!(check(ints(json!({"minContains": 2})), json!([1, "a", 2])).is_none());
+        assert!(check(ints(json!({"minContains": 0})), json!(["a"])).is_none());
+        assert!(check(ints(json!({"minContains": 0, "maxContains": 1})), json!(["a"])).is_none());
+        assert_eq!(
+            check(ints(json!({"maxContains": 1})), json!([1, 2])).unwrap().keyword,
+            "maxContains"
+        );
+        assert_eq!(check(ints(json!({"maxContains": 1})), json!(["a"])).unwrap().keyword, "contains");
+    }
+
+    #[test]
+    fn integer_bounds_are_exact() {
+        let big = |schema: Value, n: u64| check(schema, json!(n)).map(|e| e.keyword);
+        assert_eq!(
+            big(json!({"maximum": 9007199254740992u64}), 9007199254740993),
+            Some("maximum".into())
+        );
+        assert_eq!(
+            big(json!({"minimum": 9007199254740993u64}), 9007199254740992),
+            Some("minimum".into())
+        );
+        assert_eq!(big(json!({"exclusiveMaximum": 9007199254740993u64}), 9007199254740992), None);
+        assert_eq!(big(json!({"maximum": 18446744073709551615u64}), 18446744073709551615), None);
+        assert_eq!(check(json!({"minimum": -5}), json!(18446744073709551615u64)), None);
+        assert_eq!(check(json!({"maximum": 1.5}), json!(2)).unwrap().keyword, "maximum");
     }
 }

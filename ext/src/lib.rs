@@ -5,6 +5,7 @@
 //! `C1st\Middleware\OpenApiValidation\Helpers`.
 #![cfg_attr(windows, feature(abi_vectorcall))]
 
+use ext_php_rs::convert::IntoZval;
 use ext_php_rs::exception::PhpException;
 use ext_php_rs::prelude::*;
 use ext_php_rs::types::{ArrayKey, ZendHashTable, ZendObject, Zval};
@@ -69,6 +70,16 @@ fn hashtable_to_map(ht: &ZendHashTable) -> Map<String, Value> {
 
 /// Converts a JSON value as `json_decode($json, true)` would: objects become arrays.
 fn to_zval(value: &Value) -> Zval {
+    convert(value, false)
+}
+
+/// Converts a JSON value as `json_decode($json)` would: objects become `stdClass`, as format
+/// validators received them from opis/json-schema.
+fn to_decoded_zval(value: &Value) -> Zval {
+    convert(value, true)
+}
+
+fn convert(value: &Value, objects: bool) -> Zval {
     let mut zval = Zval::new();
     match value {
         Value::Null => zval.set_null(),
@@ -83,9 +94,16 @@ fn to_zval(value: &Value) -> Zval {
         Value::Array(list) => {
             let mut ht = ZendHashTable::with_capacity(u32::try_from(list.len()).unwrap_or(u32::MAX));
             for item in list {
-                let _ = ht.push(to_zval(item));
+                let _ = ht.push(convert(item, objects));
             }
             zval.set_hashtable(ht);
+        }
+        Value::Object(map) if objects => {
+            let mut object = ZendObject::new_stdclass();
+            for (key, value) in map {
+                let _ = object.set_property(key, convert(value, true));
+            }
+            let _ = object.set_zval(&mut zval, false);
         }
         Value::Object(map) => zval.set_hashtable(map_to_hashtable(map)),
     }
@@ -154,7 +172,7 @@ impl FormatHost for PhpFormats<'_> {
     }
 
     fn validate(&self, ty: &str, format: &str, value: &Value) -> Result<bool, Abort> {
-        let value = to_zval(value);
+        let value = to_decoded_zval(value);
         self.call("validate", vec![&ty, &format, &value])
     }
 }

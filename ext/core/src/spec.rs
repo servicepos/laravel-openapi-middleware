@@ -4,6 +4,7 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use indexmap::IndexMap;
 use percent_encoding::percent_decode_str;
@@ -328,44 +329,63 @@ fn uri_path(uri: &str) -> &str {
     &s[..end]
 }
 
-/// Characters a path variable may contain: RFC 3986 path characters except `/`.
-fn is_path_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || "-._~!$&'()*+,;=%:@".contains(c)
+/// Matches a URI path against a template of simple `{name}` expressions, as OpenAPI path
+/// templates are, and returns the values of its placeholders.
+///
+/// A placeholder takes one or more RFC 3986 path characters other than `/`, as
+/// `Rize\UriTemplate::extract($template, $uri, true)` did. Unlike Rize, a placeholder leaves what
+/// the literal after it needs, so `/reports/{id}.json` matches `/reports/42.json`. Earlier
+/// placeholders take as much as they can.
+pub fn extract_template(template: &str, uri: &str) -> Option<IndexMap<String, Value>> {
+    thread_local! {
+        /// Compiled templates, by template: a spec's paths are few and requests reuse them.
+        static TEMPLATES: RefCell<HashMap<String, Option<Rc<CompiledTemplate>>>> = RefCell::default();
+    }
+    let compiled = TEMPLATES.with_borrow_mut(|cache| {
+        cache
+            .entry(template.to_string())
+            .or_insert_with(|| compile_template(template).map(Rc::new))
+            .clone()
+    })?;
+    let (pattern, names) = &*compiled;
+    let captures = pattern.captures(uri)?;
+    Some(
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), template_value(captures.get(i + 1).map_or("", |m| m.as_str()))))
+            .collect(),
+    )
 }
 
-/// `Rize\UriTemplate::extract($template, $uri, true)` for templates of simple `{name}`
-/// expressions, as OpenAPI path templates are.
-pub fn extract_template(template: &str, uri: &str) -> Option<IndexMap<String, Value>> {
-    let mut params = IndexMap::new();
-    let mut rest = uri;
+/// A template's anchored regex, with one group per placeholder, and the placeholder names.
+type CompiledTemplate = (regex::Regex, Vec<String>);
+
+/// The anchored regex for a template, with one group per placeholder, and the placeholder names.
+/// `None` for templates with operator expressions (`{+x}`, `{?x}`, ...), which paths do not use.
+fn compile_template(template: &str) -> Option<CompiledTemplate> {
+    const PLACEHOLDER: &str = r"([A-Za-z0-9\-._~!$&'()*+,;=%:@]+)";
+    let mut pattern = String::from("^");
+    let mut names = Vec::new();
     let mut tpl = template;
     while !tpl.is_empty() {
-        if rest.is_empty() {
-            return None;
-        }
         let literal_end = tpl.find('{').unwrap_or(tpl.len());
         if literal_end > 0 {
-            let literal = &tpl[..literal_end];
-            rest = rest.strip_prefix(literal)?;
+            pattern.push_str(&regex::escape(&tpl[..literal_end]));
             tpl = &tpl[literal_end..];
             continue;
         }
         let close = tpl.find('}')?;
         let expr = &tpl[1..close];
-        tpl = &tpl[close + 1..];
         if expr.is_empty() || expr.starts_with(['+', '#', '.', '/', ';', '?', '&']) {
             return None;
         }
-        let name = expr.trim_end_matches('*');
-        let len = rest.find(|c: char| !is_path_char(c)).unwrap_or(rest.len());
-        let raw = &rest[..len];
-        rest = &rest[len..];
-        params.insert(name.to_string(), template_value(raw));
+        names.push(expr.trim_end_matches('*').to_string());
+        pattern.push_str(PLACEHOLDER);
+        tpl = &tpl[close + 1..];
     }
-    if !rest.is_empty() {
-        return None;
-    }
-    Some(params)
+    pattern.push('$');
+    regex::Regex::new(&pattern).ok().map(|re| (re, names))
 }
 
 fn decode(s: &str) -> String {
@@ -551,6 +571,16 @@ mod tests {
         assert!(extract_template("/path/{foo}", "/path/1/2").is_none());
         assert_eq!(extract_template("/a/{b}", "/a/x%20y").unwrap()["b"], json!("x y"));
         assert_eq!(extract_template("/a/{b}", "/a/1,2").unwrap()["b"], json!(["1", "2"]));
+        assert_eq!(
+            extract_template("/reports/{id}.json", "/reports/42.json").unwrap()["id"],
+            json!("42")
+        );
+        assert!(extract_template("/reports/{id}.json", "/reports/42.xml").is_none());
+        assert!(extract_template("/reports/{id}.json", "/reports/.json").is_none());
+        let p = extract_template("/files/{name}.{ext}", "/files/a.b.tar.gz").unwrap();
+        assert_eq!((p["name"].clone(), p["ext"].clone()), (json!("a.b.tar"), json!("gz")));
+        let p = extract_template("/range/{from}-{to}/x", "/range/2026-01-2026-12/x").unwrap();
+        assert_eq!((p["from"].clone(), p["to"].clone()), (json!("2026-01-2026"), json!("12")));
     }
 
     #[test]

@@ -83,11 +83,12 @@ fn date_time(value: &str) -> bool {
     .is_some_and(|c| check_date(&c[1], &c[2], &c[3]))
 }
 
+/// An ISO 8601 duration. opis made the leading `P` optional; it is required here.
 fn duration(value: &str) -> bool {
     static R: OnceLock<Regex> = OnceLock::new();
     re(
         &R,
-        r"(?i)^P?((((\d+D)|((\d+M(\d+D)?)|(\d+Y(\d+M(\d+D)?)?)))(T((\d+S)|(\d+M(\d+S)?)|(\d+H(\d+M(\d+S)?)?)))?)|(T((\d+S)|(\d+M(\d+S)?)|(\d+H(\d+M(\d+S)?)?)))|(\d+W))$",
+        r"(?i)^P((((\d+D)|((\d+M(\d+D)?)|(\d+Y(\d+M(\d+D)?)?)))(T((\d+S)|(\d+M(\d+S)?)|(\d+H(\d+M(\d+S)?)?)))?)|(T((\d+S)|(\d+M(\d+S)?)|(\d+H(\d+M(\d+S)?)?)))|(\d+W))$",
     )
     .is_match(value)
 }
@@ -276,6 +277,11 @@ mod tests {
         assert_eq!(validate("date-time", "2014-12-23 10:00:00"), Some(false));
         assert_eq!(validate("time", "10:00:00"), Some(true));
         assert_eq!(validate("duration", "P1Y2M"), Some(true));
+        assert_eq!(validate("duration", "PT1H"), Some(true));
+        assert_eq!(validate("duration", "P2W"), Some(true));
+        assert_eq!(validate("duration", "1D"), Some(false));
+        assert_eq!(validate("duration", "T1H"), Some(false));
+        assert_eq!(validate("duration", "1W"), Some(false));
         assert_eq!(validate("unknown", "x"), None);
     }
 
