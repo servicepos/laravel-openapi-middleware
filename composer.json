@@ -1,7 +1,7 @@
 {
     "name": "c1st/laravel-openapi-middleware",
     "type": "library",
-    "description": "Laravel OpenAPI Validation Middleware",
+    "description": "Laravel OpenAPI Validation Middleware, with its validation core in a Rust PHP extension",
     "keywords": [
         "openapi",
         "validation",
@@ -18,9 +18,6 @@
     "require": {
         "php": "^8.1",
         "ext-json": "*",
-        "ckr/arraymerger": "^2.0|^3.0",
-        "hkarlstrom/openapi-reader": "^0.5",
-        "opis/json-schema": "^2.3",
         "respect/validation": "^1.1",
         "illuminate/http": "^9.0|^10.0|^11.0|^12.0|^13.0",
         "illuminate/support": "^9.0|^10.0|^11.0|^12.0|^13.0"
@@ -31,6 +28,12 @@
         "pestphp/pest": "^2.36",
         "phpstan/phpstan": "^1.0"
     },
+    "suggest": {
+        "ext-openapi_validation": "Required. Release tags carry it prebuilt for Amazon Linux 2023: see vendor/bin/openapi-validation-extension"
+    },
+    "bin": [
+        "bin/openapi-validation-extension"
+    ],
     "autoload": {
         "psr-4": {
             "C1st\\Middleware\\": "src"
@@ -48,7 +51,12 @@
         }
     },
     "scripts": {
+        "build-ext": "cargo build --release --manifest-path ext/Cargo.toml",
         "analyse": "./vendor/bin/phpstan analyse -l 4 -c phpstan.neon src",
-        "test": "./vendor/bin/pest"
+        "test": "./vendor/bin/pest",
+        "bench": [
+            "Composer\\Config::disableProcessTimeout",
+            "bench/run.sh"
+        ]
     }
 }

@@ -1,2 +1,4 @@
 parameters:
   inferPrivatePropertyTypeFromConstructor: true
+  scanFiles:
+    - stubs/openapi_validation.php

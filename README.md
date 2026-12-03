@@ -14,12 +14,77 @@ This middleware is specifically designed for [Laravel](https://laravel.com/) app
 
 All testing has been done using Laravel Framework. The tests are done with a openapi.json file that is valid according to [Swagger/OpenAPI CLI](https://www.npmjs.com/package/swagger-cli)
 
+Loading the document, matching paths and validating data happen in a PHP extension written in Rust with [ext-php-rs](https://github.com/extphprs/ext-php-rs) (in [`ext/`](ext)). The middleware class connects it to Laravel's requests and responses.
+
+A spec file is parsed once per PHP process (each PHP-FPM worker, or an Octane server) and kept in memory; a change to the file is picked up by its modification time. `$ref`s are resolved as requests reach the paths that use them.
+
 
 ## Installation
 
-It's recommended that you use [Composer](https://getcomposer.org/download) to install.
+The middleware needs the `openapi_validation` extension. Without it, it throws an `ExtensionNotLoadedException`.
+
+Install the package with [Composer](https://getcomposer.org/download):
 ```shell
 composer require c1st/laravel-openapi-middleware
+```
+
+### Prebuilt extension (Elastic Beanstalk, Amazon Linux 2023, macOS)
+
+Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023 (x86_64 and aarch64) and on macOS with Apple silicon (arm64), in the package's `extension/` folder, so nothing compiles it.
+
+For local development with [Laravel Herd](https://herd.laravel.com) (PHP 8.5), install it once (it serves every site on that PHP version) and again after each update of the package, then restart Herd:
+```shell
+php vendor/bin/openapi-validation-extension --install
+herd restart
+```
+Herd's PHP has no extension directory, so the installer puts the file in Herd's PHP config folder (`~/Library/Application Support/Herd/config/php/85`) and enables it there by its full path. Homebrew's PHP works the same way, with its own extension directory.
+
+To install it whenever Composer installs or updates packages, add it to the app's `composer.json` scripts. `--optional` turns a failure (no build for this PHP, or no write access) into a warning, so `composer install` still succeeds in CI or as a normal user, and an install that is already up to date does nothing:
+```json
+"scripts": {
+    "post-install-cmd": ["@php vendor/bin/openapi-validation-extension --install --optional"],
+    "post-update-cmd": ["@php vendor/bin/openapi-validation-extension --install --optional"]
+}
+```
+PHP still has to be restarted to load a new build.
+
+On a server, as root, this copies the one that matches the running PHP into its `extension_dir` and enables it:
+```shell
+php vendor/bin/openapi-validation-extension --install
+```
+Without `--install` it prints the path of the matching file. On Elastic Beanstalk, run it from a predeploy hook, which runs as root after `composer install`, before PHP-FPM is started with the new version. Commit the hook as executable (`chmod +x`), as `.platform/hooks/predeploy/10-openapi-validation.sh` and, for configuration deployments, `.platform/confighooks/predeploy/10-openapi-validation.sh`:
+```shell
+#!/bin/sh
+set -e
+php vendor/bin/openapi-validation-extension --install
+```
+
+### Building the extension
+
+Elsewhere, build it with a [Rust toolchain](https://rustup.rs), the PHP development files (`php-config`, e.g. the `php-dev` package) and libclang:
+```shell
+cargo build --release --manifest-path ext/Cargo.toml
+```
+Then load `ext/target/release/libopenapi_validation.so` (`.dylib` on macOS) in php.ini:
+```ini
+extension=/path/to/libopenapi_validation.so
+```
+Laravel Herd's PHP loads it from its full path (`extension="/path/to/…"` in Herd's php.ini).
+
+### Releasing
+
+The [Release workflow](.github/workflows/release.yml) builds and tests the extension in Amazon Linux 2023 and on macOS, and tags a commit that carries the binaries. Start it with a build tag on the commit to release; the release tag drops the `build/` prefix, and a version with a hyphen becomes a pre-release (a Composer beta):
+```shell
+git tag build/v3.0.0-beta.1 && git push origin build/v3.0.0-beta.1
+```
+Pull requests that change the extension or the build run the same builds and tests without releasing.
+
+### Development
+
+To work on the package without a local PHP toolchain, use the Docker image in the repository:
+```shell
+docker build -t openapi-validation-dev .
+docker run --rm -v "$PWD":/app -w /app openapi-validation-dev sh -c 'composer build-ext && composer install && composer test'
 ```
 
 Use [Swagger/OpenAPI CLI](https://www.npmjs.com/package/swagger-cli) to validate openapi.json/openapi.yaml file, as the middleware assumes it to be valid.
@@ -121,8 +186,10 @@ There are two ways to validate formats not defined in the [OAS](https://swagger.
 
 #### Custom validator
 
+A format validator is an object with a `validate($data): bool` method, such as a `C1st\Middleware\OpenApiValidation\Formats\Format` (validators written for the 2.x versions against `Opis\JsonSchema\Format` should implement it instead, as the package no longer requires opis/json-schema), or a callable:
+
 ```php
-class MyOwnFormat implements Opis\JsonSchema\Format {
+class MyOwnFormat implements C1st\Middleware\OpenApiValidation\Formats\Format {
     public function validate($data) : bool
     {
         // Validate data
@@ -132,9 +199,11 @@ class MyOwnFormat implements Opis\JsonSchema\Format {
 }
 
 $mw = new C1st\Middleware\OpenApiValidation('/path/to/openapi.json');
-$mw->addFormat('string','my-own-format',new MyOwnFormat());
-$app->add($mw);
+$mw->addFormat('string', 'my-own-format', new MyOwnFormat());
+$mw->addFormat('string', 'even-length', fn ($data) => strlen($data) % 2 === 0);
 ```
+
+The extension validates the formats of the OAS and JSON Schema specifications natively (`date`, `date-time`, `email`, `uuid`, `ipv4`, `uri`, ...). `email`, `hostname` and the URI formats follow their RFCs closely, but are not PHP's `filter_var()` rules that opis/json-schema used, so rare edge cases can be judged differently.
 
 #### Respect Validation
 
@@ -161,6 +230,24 @@ or
     "type": "integer",
     "format":"between(10, 20)"
 }
+```
+
+## Benchmark
+
+`bench/` times the middleware on every operation of the [Customers 1st API spec](https://api-docs.c1st.com/spec.json), with requests and responses generated from its schemas, against the last pure-PHP version (`bc028db`, on opis/json-schema). Each request is validated in full, response included. "FPM" builds the middleware for each request, as PHP-FPM does; "Octane" reuses one instance.
+
+![Benchmark results](bench/results/results.svg)
+
+The numbers are in [bench/results/results.md](bench/results/results.md). To run it again:
+```shell
+docker build -t openapi-validation-dev .
+docker run --rm -v "$PWD":/app openapi-validation-dev composer bench
+```
+`SPEC` (a URL or a path) and `BASELINE` (a git revision) change what it runs against. `BENCH_OPTIONS` (JSON) sets middleware options, such as `{"validateResponse":false}` to time request validation alone, and `BENCH_SPEC=array` passes the spec as an OPcached PHP array instead of a path.
+
+`bench/api.py` times live requests instead: the same GET endpoints on a deployment with the pure-PHP middleware (production) and one with the extension (staging), interleaved and paced under the API's rate limit, and charts them in `bench/results/api.svg`. These are whole requests, servers and database included, so its "No route" case, Laravel without the middleware, shows how far the two servers differ by themselves:
+```shell
+API_TOKEN=... python3 bench/api.py
 ```
 
 ## License

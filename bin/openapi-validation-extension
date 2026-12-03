@@ -1,0 +1,89 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Finds the prebuilt openapi_validation extension that matches this PHP, among those released with
+ * the package in extension/, and optionally installs it.
+ *
+ *   openapi-validation-extension            prints the path of the matching file
+ *   openapi-validation-extension --install  copies it into PHP's extension_dir (or, for Laravel
+ *                                           Herd, its ini directory) and enables it with an ini
+ *                                           file in PHP's scan directory (as root on a server, then
+ *                                           restart PHP-FPM)
+ *   ... --install --optional               the same, but a failure is a warning, for Composer
+ *                                           scripts: exits 0 where it cannot install
+ *
+ * Releases carry builds for Amazon Linux 2023 (x86_64, aarch64) and macOS on Apple silicon (arm64,
+ * for Laravel Herd's or Homebrew's PHP).
+ */
+
+$platform = ['Linux' => 'linux-gnu', 'Darwin' => 'darwin'][PHP_OS_FAMILY] ?? strtolower(PHP_OS_FAMILY);
+$name = sprintf(
+    'openapi_validation-php%d.%d-%s-%s-%s.so',
+    PHP_MAJOR_VERSION,
+    PHP_MINOR_VERSION,
+    PHP_ZTS ? 'zts' : 'nts',
+    php_uname('m'),
+    $platform
+);
+$optional = in_array('--optional', $argv, true);
+$fail = function (string $message) use ($optional): never {
+    fwrite(STDERR, ($optional ? "openapi_validation extension not installed: " : '') . $message);
+    exit($optional ? 0 : 1);
+};
+$dir = dirname(__DIR__) . '/extension';
+$source = "$dir/$name";
+
+if (! is_file($source)) {
+    $available = array_map('basename', glob("$dir/*.so") ?: []);
+    $fail("No prebuilt openapi_validation extension for this PHP ($name).\n"
+        . ($available ? 'Available: ' . implode(', ', $available) . "\n" : "This copy of the package has none: only release tags carry them.\n")
+        . "Build it from source instead: cargo build --release --manifest-path ext/Cargo.toml\n");
+}
+
+if (! in_array('--install', $argv, true)) {
+    echo $source, "\n";
+    exit(0);
+}
+
+$extensionDir = ini_get('extension_dir');
+// The scan directory: from PHP_INI_SCAN_DIR, or the folder of the ini files PHP read (Laravel
+// Herd's PHP sets its folder without the variable), or the one PHP was built with
+$scanDirs = array_merge(
+    explode(PATH_SEPARATOR, (string) getenv('PHP_INI_SCAN_DIR')),
+    array_map(fn ($file) => dirname(trim($file)), explode(',', (string) php_ini_scanned_files())),
+    [PHP_CONFIG_FILE_SCAN_DIR]
+);
+$scanDirs = array_values(array_unique(array_filter($scanDirs, fn ($dir) => $dir !== '' && $dir !== '.')));
+$scanDir = current(array_filter($scanDirs, 'is_dir'));
+if (! $scanDir) {
+    $fail("Cannot find PHP's ini scan directory (" . implode(PATH_SEPARATOR, $scanDirs) . ").\n");
+}
+
+// PHP's extension_dir when it has one. Laravel Herd's PHP has none (its extension_dir does not
+// exist), but loads an extension from an absolute path: keep the file next to its ini files then.
+if ($extensionDir && is_dir($extensionDir)) {
+    $target = "$extensionDir/openapi_validation.so";
+    $line = 'extension=openapi_validation.so';
+} else {
+    $target = "$scanDir/openapi_validation.so";
+    $line = 'extension="' . $target . '"';
+}
+
+$ini = "$scanDir/50-openapi_validation.ini";
+if (is_file($target) && hash_file('sha256', $target) === hash_file('sha256', $source) && @file_get_contents($ini) === "$line\n") {
+    echo "The openapi_validation extension ($name) is installed and up to date.\n";
+    exit(0);
+}
+
+// Copy, then rename over the old file: a running PHP keeps its mapping of the old one intact
+$temporary = "$target.new";
+if (! @copy($source, $temporary) || ! @chmod($temporary, 0755) || ! @rename($temporary, $target)) {
+    @unlink($temporary);
+    $fail("Could not install $target: run this as root.\n");
+}
+if (@file_get_contents($ini) !== "$line\n" && false === @file_put_contents($ini, "$line\n")) {
+    $fail("Could not write $ini: run this as root.\n");
+}
+
+echo "Installed $name as $target and enabled it in $ini.\n"
+    . "Restart PHP to load it: PHP-FPM on a server, `herd restart` with Laravel Herd.\n";
