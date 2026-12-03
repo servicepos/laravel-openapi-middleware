@@ -40,7 +40,14 @@ if (! in_array('--install', $argv, true)) {
 }
 
 $extensionDir = ini_get('extension_dir');
-$scanDirs = explode(PATH_SEPARATOR, (string) (getenv('PHP_INI_SCAN_DIR') ?: PHP_CONFIG_FILE_SCAN_DIR));
+// The scan directory: from PHP_INI_SCAN_DIR, or the folder of the ini files PHP read (Laravel
+// Herd's PHP sets its folder without the variable), or the one PHP was built with
+$scanDirs = array_merge(
+    explode(PATH_SEPARATOR, (string) getenv('PHP_INI_SCAN_DIR')),
+    array_map(fn ($file) => dirname(trim($file)), explode(',', (string) php_ini_scanned_files())),
+    [PHP_CONFIG_FILE_SCAN_DIR]
+);
+$scanDirs = array_values(array_unique(array_filter($scanDirs, fn ($dir) => $dir !== '' && $dir !== '.')));
 $scanDir = current(array_filter($scanDirs, 'is_dir'));
 if (! $scanDir) {
     fwrite(STDERR, "Cannot find PHP's ini scan directory (" . implode(PATH_SEPARATOR, $scanDirs) . ").\n");
