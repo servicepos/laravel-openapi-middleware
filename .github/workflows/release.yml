@@ -39,7 +39,7 @@ jobs:
         INPUT: ${{ inputs.version }}
       run: |
         if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-          tag=v0.0.0-dry-run
+          tag=v0.0.0-dryrun
         elif [ "$GITHUB_EVENT_NAME" = push ]; then
           tag="${GITHUB_REF_NAME#build/}"
         else
