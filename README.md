@@ -234,7 +234,7 @@ The numbers are in [bench/results/results.md](bench/results/results.md). To run 
 docker build -t openapi-validation-dev .
 docker run --rm -v "$PWD":/app openapi-validation-dev composer bench
 ```
-`SPEC` (a URL or a path) and `BASELINE` (a git revision) change what it runs against.
+`SPEC` (a URL or a path) and `BASELINE` (a git revision) change what it runs against. `BENCH_OPTIONS` (JSON) sets middleware options, such as `{"validateResponse":false}` to time request validation alone, and `BENCH_SPEC=array` passes the spec as an OPcached PHP array instead of a path.
 
 ## License
 

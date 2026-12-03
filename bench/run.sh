@@ -16,7 +16,7 @@ WORK=bench/.work
 OUT=bench/results
 SPEC=${SPEC:-https://api-docs.c1st.com/spec.json}
 BASELINE=${BASELINE:-bc028db}
-PHP="php -d opcache.enable_cli=1 -d memory_limit=1G"
+PHP="php -d opcache.enable_cli=1 -d opcache.file_update_protection=0 -d memory_limit=1G"
 mkdir -p "$WORK" "$OUT"
 
 echo "Building the extension"

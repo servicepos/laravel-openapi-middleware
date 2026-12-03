@@ -24,8 +24,20 @@ use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 
 [, , $label, $file, $scenarioFile, $mode] = $argv;
-// A spec may use formats it does not define; both implementations then skip them
-$options = ['missingFormatException' => false];
+// A spec may use formats it does not define; both implementations then skip them.
+// BENCH_OPTIONS (JSON) adds middleware options, e.g. {"validateResponse":false} to time requests only.
+$options = ['missingFormatException' => false] + json_decode(getenv('BENCH_OPTIONS') ?: '{}', true);
+
+// BENCH_SPEC=array passes the spec as a PHP array from a var_export()ed file, as an app that
+// compiles its spec for OPcache does, instead of the path
+$schema = fn () => $file;
+if ('array' === getenv('BENCH_SPEC')) {
+    $compiled = dirname($scenarioFile) . '/spec.compiled.php';
+    if (! is_file($compiled) || filemtime($compiled) < filemtime($file)) {
+        file_put_contents($compiled, '<?php return ' . var_export(json_decode(file_get_contents($file), true), true) . ';');
+    }
+    $schema = fn () => require $compiled;
+}
 
 $all = [];
 foreach (json_decode(file_get_contents($scenarioFile), true) as $scenario) {
@@ -42,7 +54,7 @@ $request = function (array $s): Request {
     return $request;
 };
 $next = fn (array $s) => fn () => null === $s['response'] ? new Response('', $s['status']) : new JsonResponse($s['response'], $s['status']);
-$fresh = fn (Request $r, array $s) => (new OpenApiValidation($file, $options))->handle($r, $next($s));
+$fresh = fn (Request $r, array $s) => (new OpenApiValidation($schema(), $options))->handle($r, $next($s));
 
 if ('check' === $mode) {
     $accepted = [];
@@ -74,7 +86,7 @@ foreach (['GET /customers/{customerId}', 'POST /customers', 'GET /customers', 'G
     }
 }
 $cases["FPM: all $count operations"] = measure($scenarios, $request, $fresh, 10);
-$middleware = new OpenApiValidation($file, $options);
+$middleware = new OpenApiValidation($schema(), $options);
 $cases["Octane: all $count operations"] = measure($scenarios, $request, fn (Request $r, array $s) => $middleware->handle($r, $next($s)), 20);
 
 report($label, $cases);
