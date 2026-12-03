@@ -41,7 +41,9 @@ if (! in_array('--install', $argv, true)) {
 $extensionDir = ini_get('extension_dir');
 $scanDir = explode(PATH_SEPARATOR, (string) (getenv('PHP_INI_SCAN_DIR') ?: PHP_CONFIG_FILE_SCAN_DIR))[0];
 if (! $extensionDir || ! is_dir($extensionDir) || ! $scanDir || ! is_dir($scanDir)) {
-    fwrite(STDERR, "Cannot find PHP's extension_dir ($extensionDir) or ini scan directory ($scanDir).\n");
+    fwrite(STDERR, "Cannot find PHP's extension_dir ($extensionDir) or ini scan directory ($scanDir).\n"
+        . "This PHP (" . PHP_BINARY . ") may be a static build that cannot load extensions, such as Laravel Herd's:\n"
+        . "use one that can, such as Homebrew's (brew install php) or Docker.\n");
     exit(1);
 }
 
