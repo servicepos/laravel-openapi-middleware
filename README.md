@@ -245,6 +245,11 @@ docker run --rm -v "$PWD":/app openapi-validation-dev composer bench
 ```
 `SPEC` (a URL or a path) and `BASELINE` (a git revision) change what it runs against. `BENCH_OPTIONS` (JSON) sets middleware options, such as `{"validateResponse":false}` to time request validation alone, and `BENCH_SPEC=array` passes the spec as an OPcached PHP array instead of a path.
 
+`bench/api.py` times live requests instead: the same GET endpoints on a deployment with the pure-PHP middleware (production) and one with the extension (staging), interleaved and paced under the API's rate limit, and charts them in `bench/results/api.svg`. These are whole requests, servers and database included, so its "No route" case, Laravel without the middleware, shows how far the two servers differ by themselves:
+```shell
+API_TOKEN=... python3 bench/api.py
+```
+
 ## License
 
 The OpenAPI Validation Middleware is licensed under the MIT license. See [License File](LICENSE) for more information.
