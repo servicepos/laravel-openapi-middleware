@@ -1,0 +1,110 @@
+name: Release
+
+# Builds the extension for the Elastic Beanstalk PHP platform (Amazon Linux 2023) and releases a
+# tag whose commit carries the binaries in extension/, so that `composer install` brings them along
+# and servers never compile anything.
+#
+# Start it by pushing a build tag from the commit to release:
+#   git tag build/v3.0.0-beta.1 && git push origin build/v3.0.0-beta.1
+# or, once this workflow is on the default branch, from the Actions tab (Run workflow).
+# The release tag is the version without "build/". A version with a hyphen, such as
+# 3.0.0-beta.1, becomes a GitHub pre-release and a Composer beta.
+
+on:
+  push:
+    tags: [ "build/v*" ]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, such as 3.0.0-beta.1"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  PHP_VERSION: "8.5"
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+    - id: version
+      env:
+        INPUT: ${{ inputs.version }}
+      run: |
+        if [ "$GITHUB_EVENT_NAME" = push ]; then
+          tag="${GITHUB_REF_NAME#build/}"
+        else
+          tag="v${INPUT#v}"
+        fi
+        if ! echo "$tag" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'; then
+          echo "::error::$tag is not a version such as v3.0.0 or v3.0.0-beta.1"
+          exit 1
+        fi
+        echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+        - arch: x86_64
+          runner: ubuntu-24.04
+        - arch: aarch64
+          runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+    - uses: actions/checkout@v5
+
+    - name: Build and test in Amazon Linux 2023
+      run: |
+        docker run --rm -v "$PWD":/src -w /src -e PHP_VERSION="$PHP_VERSION" amazonlinux:2023 release/build-al2023.sh
+        sudo chown -R "$(id -u):$(id -g)" .
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: extension-${{ matrix.arch }}
+        path: extension/*.so
+        if-no-files-found: error
+
+  release:
+    needs: [ version, build ]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.version.outputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+    - uses: actions/checkout@v5
+
+    - uses: actions/download-artifact@v5
+      with:
+        pattern: extension-*
+        path: extension
+        merge-multiple: true
+
+    - name: Tag a commit that carries the binaries
+      run: |
+        if git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+          echo "::error::Tag $TAG already exists"
+          exit 1
+        fi
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+        git add --force extension/*.so
+        git commit --quiet -m "Release $TAG with prebuilt extensions for PHP $PHP_VERSION on Amazon Linux 2023"
+        git tag "$TAG"
+        git push origin "refs/tags/$TAG"
+
+    - name: Create the GitHub release
+      run: |
+        prerelease=
+        case "$TAG" in *-*) prerelease=--prerelease ;; esac
+        gh release create "$TAG" extension/*.so $prerelease --verify-tag --title "$TAG" --notes \
+          "Prebuilt openapi_validation extension for PHP $PHP_VERSION (NTS) on Amazon Linux 2023, x86_64 and aarch64. Composer installs it with the package: run \`vendor/bin/openapi-validation-extension --install\` as root and restart PHP-FPM."
+
+    - name: Remove the build tag
+      if: github.event_name == 'push'
+      run: git push origin ":refs/tags/$GITHUB_REF_NAME"
