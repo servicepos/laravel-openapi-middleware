@@ -5,12 +5,13 @@
  * the package in extension/, and optionally installs it.
  *
  *   openapi-validation-extension            prints the path of the matching file
- *   openapi-validation-extension --install  copies it into PHP's extension_dir and enables it with an
- *                                           ini file in PHP's scan directory (as root on a server,
- *                                           then restart PHP-FPM)
+ *   openapi-validation-extension --install  copies it into PHP's extension_dir (or, for Laravel
+ *                                           Herd, its ini directory) and enables it with an ini
+ *                                           file in PHP's scan directory (as root on a server, then
+ *                                           restart PHP-FPM)
  *
  * Releases carry builds for Amazon Linux 2023 (x86_64, aarch64) and macOS on Apple silicon (arm64,
- * for Homebrew's PHP).
+ * for Laravel Herd's or Homebrew's PHP).
  */
 
 $platform = ['Linux' => 'linux-gnu', 'Darwin' => 'darwin'][PHP_OS_FAMILY] ?? strtolower(PHP_OS_FAMILY);
@@ -39,16 +40,24 @@ if (! in_array('--install', $argv, true)) {
 }
 
 $extensionDir = ini_get('extension_dir');
-$scanDir = explode(PATH_SEPARATOR, (string) (getenv('PHP_INI_SCAN_DIR') ?: PHP_CONFIG_FILE_SCAN_DIR))[0];
-if (! $extensionDir || ! is_dir($extensionDir) || ! $scanDir || ! is_dir($scanDir)) {
-    fwrite(STDERR, "Cannot find PHP's extension_dir ($extensionDir) or ini scan directory ($scanDir).\n"
-        . "This PHP (" . PHP_BINARY . ") may be a static build that cannot load extensions, such as Laravel Herd's:\n"
-        . "use one that can, such as Homebrew's (brew install php) or Docker.\n");
+$scanDirs = explode(PATH_SEPARATOR, (string) (getenv('PHP_INI_SCAN_DIR') ?: PHP_CONFIG_FILE_SCAN_DIR));
+$scanDir = current(array_filter($scanDirs, 'is_dir'));
+if (! $scanDir) {
+    fwrite(STDERR, "Cannot find PHP's ini scan directory (" . implode(PATH_SEPARATOR, $scanDirs) . ").\n");
     exit(1);
 }
 
+// PHP's extension_dir when it has one. Laravel Herd's PHP has none (its extension_dir does not
+// exist), but loads an extension from an absolute path: keep the file next to its ini files then.
+if ($extensionDir && is_dir($extensionDir)) {
+    $target = "$extensionDir/openapi_validation.so";
+    $line = 'extension=openapi_validation.so';
+} else {
+    $target = "$scanDir/openapi_validation.so";
+    $line = 'extension="' . $target . '"';
+}
+
 // Copy, then rename over the old file: a running PHP keeps its mapping of the old one intact
-$target = "$extensionDir/openapi_validation.so";
 $temporary = "$target.new";
 if (! copy($source, $temporary) || ! chmod($temporary, 0755) || ! rename($temporary, $target)) {
     @unlink($temporary);
@@ -56,9 +65,10 @@ if (! copy($source, $temporary) || ! chmod($temporary, 0755) || ! rename($tempor
     exit(1);
 }
 $ini = "$scanDir/50-openapi_validation.ini";
-if (! is_file($ini) && false === file_put_contents($ini, "extension=openapi_validation.so\n")) {
+if (@file_get_contents($ini) !== "$line\n" && false === file_put_contents($ini, "$line\n")) {
     fwrite(STDERR, "Could not write $ini: run this as root.\n");
     exit(1);
 }
 
-echo "Installed $name as $target and enabled it in $ini. Restart PHP-FPM to load it.\n";
+echo "Installed $name as $target and enabled it in $ini.\n"
+    . "Restart PHP to load it: PHP-FPM on a server, `herd restart` with Laravel Herd.\n";

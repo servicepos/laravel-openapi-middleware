@@ -30,7 +30,14 @@ composer require c1st/laravel-openapi-middleware
 
 ### Prebuilt extension (Elastic Beanstalk, Amazon Linux 2023, macOS)
 
-Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023 (x86_64 and aarch64) and on macOS with Apple silicon (arm64, for Homebrew's `php`), in the package's `extension/` folder, so nothing compiles it. On a Mac with Homebrew PHP, `--install` needs no root; restart PHP afterwards (`brew services restart php`).
+Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023 (x86_64 and aarch64) and on macOS with Apple silicon (arm64), in the package's `extension/` folder, so nothing compiles it.
+
+For local development with [Laravel Herd](https://herd.laravel.com) (PHP 8.5), install it once (it serves every site on that PHP version) and again after each update of the package, then restart Herd:
+```shell
+php vendor/bin/openapi-validation-extension --install
+herd restart
+```
+Herd's PHP has no extension directory, so the installer puts the file in Herd's PHP config folder (`~/Library/Application Support/Herd/config/php/85`) and enables it there by its full path. Homebrew's PHP works the same way, with its own extension directory.
 
 On a server, as root, this copies the one that matches the running PHP into its `extension_dir` and enables it:
 ```shell
@@ -53,7 +60,7 @@ Then load `ext/target/release/libopenapi_validation.so` (`.dylib` on macOS) in p
 ```ini
 extension=/path/to/libopenapi_validation.so
 ```
-The PHP that runs it must be able to load extensions: the static PHP builds of Laravel Herd cannot.
+Laravel Herd's PHP loads it from its full path (`extension="/path/to/…"` in Herd's php.ini).
 
 ### Releasing
 
