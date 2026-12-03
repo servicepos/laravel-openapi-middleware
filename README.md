@@ -21,7 +21,29 @@ A spec file is parsed once per PHP process (each PHP-FPM worker, or an Octane se
 
 ## Installation
 
-The middleware needs the `openapi_validation` extension. Build it with a [Rust toolchain](https://rustup.rs), the PHP development files (`php-config`, e.g. the `php-dev` package) and libclang:
+The middleware needs the `openapi_validation` extension. Without it, it throws an `ExtensionNotLoadedException`.
+
+Install the package with [Composer](https://getcomposer.org/download):
+```shell
+composer require c1st/laravel-openapi-middleware
+```
+
+### Prebuilt extension (Elastic Beanstalk, Amazon Linux 2023)
+
+Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023, x86_64 and aarch64, in the package's `extension/` folder, so the server compiles nothing. As root, this copies the one that matches the running PHP into its `extension_dir` and enables it:
+```shell
+php vendor/bin/openapi-validation-extension --install
+```
+Without `--install` it prints the path of the matching file. On Elastic Beanstalk, run it from a predeploy hook, which runs as root after `composer install`, before PHP-FPM is started with the new version. Commit the hook as executable (`chmod +x`), as `.platform/hooks/predeploy/10-openapi-validation.sh` and, for configuration deployments, `.platform/confighooks/predeploy/10-openapi-validation.sh`:
+```shell
+#!/bin/sh
+set -e
+php vendor/bin/openapi-validation-extension --install
+```
+
+### Building the extension
+
+Elsewhere, build it with a [Rust toolchain](https://rustup.rs), the PHP development files (`php-config`, e.g. the `php-dev` package) and libclang:
 ```shell
 cargo build --release --manifest-path ext/Cargo.toml
 ```
@@ -29,12 +51,16 @@ Then load `ext/target/release/libopenapi_validation.so` (`.dylib` on macOS) in p
 ```ini
 extension=/path/to/libopenapi_validation.so
 ```
-The PHP that runs it must be able to load extensions: the static PHP builds of Laravel Herd cannot. Without the extension, the middleware throws an `ExtensionNotLoadedException`.
+The PHP that runs it must be able to load extensions: the static PHP builds of Laravel Herd cannot.
 
-Then install the package with [Composer](https://getcomposer.org/download):
+### Releasing
+
+The [Release workflow](.github/workflows/release.yml) builds and tests the extension in Amazon Linux 2023 and tags a commit that carries the binaries. Start it with a build tag on the commit to release; the release tag drops the `build/` prefix, and a version with a hyphen becomes a pre-release (a Composer beta):
 ```shell
-composer require c1st/laravel-openapi-middleware
+git tag build/v3.0.0-beta.1 && git push origin build/v3.0.0-beta.1
 ```
+
+### Development
 
 To work on the package without a local PHP toolchain, use the Docker image in the repository:
 ```shell

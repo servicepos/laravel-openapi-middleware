@@ -1,0 +1,57 @@
+#!/usr/bin/env php
+<?php
+/**
+ * Finds the prebuilt openapi_validation extension that matches this PHP, among those released with
+ * the package in extension/, and optionally installs it.
+ *
+ *   openapi-validation-extension            prints the path of the matching file
+ *   openapi-validation-extension --install  copies it into PHP's extension_dir and enables it with an
+ *                                           ini file in PHP's scan directory (run as root, then
+ *                                           restart PHP-FPM)
+ */
+
+$name = sprintf(
+    'openapi_validation-php%d.%d-%s-%s-linux-gnu.so',
+    PHP_MAJOR_VERSION,
+    PHP_MINOR_VERSION,
+    PHP_ZTS ? 'zts' : 'nts',
+    php_uname('m')
+);
+$dir = dirname(__DIR__) . '/extension';
+$source = "$dir/$name";
+
+if (PHP_OS_FAMILY !== 'Linux' || ! is_file($source)) {
+    $available = array_map('basename', glob("$dir/*.so") ?: []);
+    fwrite(STDERR, "No prebuilt openapi_validation extension for this PHP ($name).\n"
+        . ($available ? 'Available: ' . implode(', ', $available) . "\n" : "This copy of the package has none: only release tags carry them.\n")
+        . "Build it from source instead: cargo build --release --manifest-path ext/Cargo.toml\n");
+    exit(1);
+}
+
+if (! in_array('--install', $argv, true)) {
+    echo $source, "\n";
+    exit(0);
+}
+
+$extensionDir = ini_get('extension_dir');
+$scanDir = explode(PATH_SEPARATOR, (string) (getenv('PHP_INI_SCAN_DIR') ?: PHP_CONFIG_FILE_SCAN_DIR))[0];
+if (! $extensionDir || ! is_dir($extensionDir) || ! $scanDir || ! is_dir($scanDir)) {
+    fwrite(STDERR, "Cannot find PHP's extension_dir ($extensionDir) or ini scan directory ($scanDir).\n");
+    exit(1);
+}
+
+// Copy, then rename over the old file: a running PHP keeps its mapping of the old one intact
+$target = "$extensionDir/openapi_validation.so";
+$temporary = "$target.new";
+if (! copy($source, $temporary) || ! chmod($temporary, 0755) || ! rename($temporary, $target)) {
+    @unlink($temporary);
+    fwrite(STDERR, "Could not install $target: run this as root.\n");
+    exit(1);
+}
+$ini = "$scanDir/50-openapi_validation.ini";
+if (! is_file($ini) && false === file_put_contents($ini, "extension=openapi_validation.so\n")) {
+    fwrite(STDERR, "Could not write $ini: run this as root.\n");
+    exit(1);
+}
+
+echo "Installed $name as $target and enabled it in $ini. Restart PHP-FPM to load it.\n";

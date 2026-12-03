@@ -8,3 +8,4 @@ composer.phar
 bench/results/results.json
 bench/results/results.md
 bench/results/results.svg
+/extension/
