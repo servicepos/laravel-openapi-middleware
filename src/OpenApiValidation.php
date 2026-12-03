@@ -79,7 +79,7 @@ class OpenApiValidation
      * Adds a validator for a format.
      *
      * @param object|callable $format An object with a validate($data): bool method (such as a
-     *                                Formats\Format or an Opis\JsonSchema\Format), or a callable taking the value
+     *                                Formats\Format), or a callable taking the value
      */
     public function addFormat(string $type, string $name, object|callable $format)
     {

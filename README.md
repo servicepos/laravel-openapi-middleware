@@ -177,7 +177,7 @@ There are two ways to validate formats not defined in the [OAS](https://swagger.
 
 #### Custom validator
 
-A format validator is an object with a `validate($data): bool` method, such as a `C1st\Middleware\OpenApiValidation\Formats\Format` (an `Opis\JsonSchema\Format` works too), or a callable:
+A format validator is an object with a `validate($data): bool` method, such as a `C1st\Middleware\OpenApiValidation\Formats\Format` (validators written for the 2.x versions against `Opis\JsonSchema\Format` should implement it instead, as the package no longer requires opis/json-schema), or a callable:
 
 ```php
 class MyOwnFormat implements C1st\Middleware\OpenApiValidation\Formats\Format {
