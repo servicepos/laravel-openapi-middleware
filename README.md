@@ -39,6 +39,15 @@ herd restart
 ```
 Herd's PHP has no extension directory, so the installer puts the file in Herd's PHP config folder (`~/Library/Application Support/Herd/config/php/85`) and enables it there by its full path. Homebrew's PHP works the same way, with its own extension directory.
 
+To install it whenever Composer installs or updates packages, add it to the app's `composer.json` scripts. `--optional` turns a failure (no build for this PHP, or no write access) into a warning, so `composer install` still succeeds in CI or as a normal user, and an install that is already up to date does nothing:
+```json
+"scripts": {
+    "post-install-cmd": ["@php vendor/bin/openapi-validation-extension --install --optional"],
+    "post-update-cmd": ["@php vendor/bin/openapi-validation-extension --install --optional"]
+}
+```
+PHP still has to be restarted to load a new build.
+
 On a server, as root, this copies the one that matches the running PHP into its `extension_dir` and enables it:
 ```shell
 php vendor/bin/openapi-validation-extension --install
