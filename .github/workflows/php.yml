@@ -22,6 +22,17 @@ jobs:
         php-version: '8.4'
         tools: php-config
 
+    # The runner image ships several LLVM versions. bindgen must use the libclang that matches
+    # the clang whose builtin headers it includes, or the SSE intrinsics in PHP's headers fail
+    # to parse, so pin both to the distribution's default version.
+    - name: Pin libclang for bindgen
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang libclang-dev
+        v=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
+        echo "LIBCLANG_PATH=/usr/lib/llvm-$v/lib" >> "$GITHUB_ENV"
+        echo "CLANG_PATH=/usr/lib/llvm-$v/bin/clang" >> "$GITHUB_ENV"
+
     - uses: dtolnay/rust-toolchain@stable
       with:
         components: clippy, rustfmt
