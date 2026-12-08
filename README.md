@@ -18,7 +18,7 @@ Loading the document, matching paths and validating data happen in a PHP extensi
 
 A spec file is compiled once: `$ref`s resolved, schemas converted to JSON Schema and paths indexed. The result is written to a cache file and memory-mapped read-only, so every PHP process on the server (each PHP-FPM worker, or an Octane server) reads the same copy from the OS page cache instead of holding its own. The first process to load a changed spec (by modification time and size) compiles it again: about 30 ms for a 1.2 MB spec. Every other load maps the file, in about 2 ms, once per process.
 
-The cache file is kept in `openapi-validation-{user id}` in the temp directory (`TMPDIR`, else `/tmp`), created readable only by that user. Set the environment variable `OPENAPI_VALIDATION_CACHE_DIR` to another directory, or to `off` to compile in memory in each process instead. PHP-FPM clears the environment of its workers by default: pass it with `env[OPENAPI_VALIDATION_CACHE_DIR] = ...` in the pool configuration. A spec passed as an array is never cached to a file.
+The cache file is kept in `openapi-validation-{user id}` in the temp directory (`TMPDIR`, else `/tmp`), created readable only by that user. A directory that is not that user's, that others can write to, or that is a symlink is not used: the spec is then compiled in memory in each process. Set the environment variable `OPENAPI_VALIDATION_CACHE_DIR` to another directory, or to `off` to compile in memory in each process instead. PHP-FPM clears the environment of its workers by default: pass it with `env[OPENAPI_VALIDATION_CACHE_DIR] = ...` in the pool configuration. A spec passed as an array is never cached to a file.
 
 
 ## Installation

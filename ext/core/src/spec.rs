@@ -98,6 +98,10 @@ impl Document {
     /// Maps a compiled document, checking that it is one of this build.
     fn map(file: &Path) -> Result<Self, String> {
         let handle = fs::File::open(file).map_err(|e| e.to_string())?;
+        let meta = handle.metadata().map_err(|e| e.to_string())?;
+        if !meta.is_file() || !owned_and_not_shared(&meta) {
+            return Err("not a file of this user's alone".into());
+        }
         // Safety: cache files are only ever replaced by renaming a new file over them, never
         // changed in place, so the mapped bytes stay as they are.
         let map = unsafe { memmap2::Mmap::map(&handle) }.map_err(|e| e.to_string())?;
@@ -274,8 +278,8 @@ fn cache_file(path: &str) -> Option<PathBuf> {
     let version = hash(&|h| {
         (modified.as_nanos(), meta.len(), compile::FORMAT, env!("CARGO_PKG_VERSION")).hash(h);
     });
-    if !dir.is_dir() {
-        create_private_dir(&dir).ok()?;
+    if !private_dir(&dir) {
+        return None;
     }
     Some(dir.join(format!("{spec:016x}-{version:016x}.rkyv")))
 }
@@ -291,19 +295,46 @@ fn user_id() -> u32 {
     0
 }
 
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(dir)
+/// Creates the cache directory, readable by the current user only, if it is missing, and checks
+/// that only that user can put files in it: a directory another user created first (say in a
+/// shared `/tmp`) could otherwise hand this process their compiled spec, or a symlink to write
+/// through. Anything else turns the cache off.
+fn private_dir(dir: &Path) -> bool {
+    if fs::symlink_metadata(dir).is_err() {
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        if let Some(parent) = dir.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        // Another worker may create it at the same time: check whatever is there either way
+        let _ = builder.create(dir);
+    }
+    fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && owned_and_not_shared(&meta))
+}
+
+/// Owned by the current user and writable by no one else.
+#[cfg(unix)]
+fn owned_and_not_shared(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.uid() == user_id() && meta.mode() & 0o022 == 0
+}
+
+#[cfg(not(unix))]
+fn owned_and_not_shared(_: &fs::Metadata) -> bool {
+    true
 }
 
 /// Writes a file under a temporary name and renames it into place, so that a reader sees the
 /// whole file or none, and a file mapped by a running process is never changed.
 fn write_atomically(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
-    let result = fs::File::create(&temporary)
+    // A leftover of a process that had the same id: create_new then never follows a symlink
+    let _ = fs::remove_file(&temporary);
+    let result = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
         .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
         .and_then(|()| fs::rename(&temporary, file));
     if result.is_err() {
@@ -611,5 +642,36 @@ mod tests {
     fn normalizes_templates() {
         assert_eq!(normalize_path_template("/products/{id}/x/{y?}"), "/products/{}/x/{}");
         assert_eq!(template_names("/products/{id}/x/{y}"), vec!["id", "y"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_dir_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("openapi-validation-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let dir = base.join("new");
+        assert!(private_dir(&dir), "a directory it creates");
+        assert_eq!(fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let shared = base.join("shared");
+        fs::create_dir(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!private_dir(&shared), "a directory others can write to");
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!private_dir(&link), "a symlink, even to a private directory");
+
+        let file = dir.join("spec.rkyv");
+        fs::write(&file, b"x").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            Document::map(&file).unwrap_err().contains("this user's alone"),
+            "a file others can write to"
+        );
+
+        fs::remove_dir_all(&base).unwrap();
     }
 }
