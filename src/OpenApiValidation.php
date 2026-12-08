@@ -3,28 +3,30 @@
 namespace C1st\Middleware;
 
 use Closure;
-use Exception;
 use C1st\Middleware\OpenApiValidation\Exception\BeforeHandlerException;
+use C1st\Middleware\OpenApiValidation\Exception\ExtensionNotLoadedException;
 use C1st\Middleware\OpenApiValidation\Exception\FileNotFoundException;
 use C1st\Middleware\OpenApiValidation\Exception\InvalidOptionException;
-use C1st\Middleware\OpenApiValidation\Exception\MissingFormatException;
 use C1st\Middleware\OpenApiValidation\Exception\PathNotFoundException;
-use C1st\Middleware\OpenApiValidation\Helpers\Json as JsonHelper;
-use C1st\Middleware\OpenApiValidation\Helpers\Schema as SchemaHelper;
-use C1st\Middleware\OpenApiValidation\Property;
-use HKarlstrom\OpenApiReader\OpenApiReader;
+use C1st\Middleware\OpenApiValidation\FormatRegistry;
+use C1st\OpenApiValidation\Spec;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Routing\Route;
-use Opis\JsonSchema\Errors\ValidationError;
-use Opis\JsonSchema\Resolvers\FormatResolver;
-use Opis\JsonSchema\Validator;
+use Symfony\Component\HttpFoundation\File\UploadedFile;
 
+/**
+ * Laravel middleware that validates requests and responses against an OpenAPI document.
+ *
+ * Loading the document, matching paths and validating data happen in the openapi_validation
+ * extension (written in Rust, see ext/). This class connects it to Laravel's requests and responses.
+ */
 class OpenApiValidation
 {
+    private Spec $spec;
+    private FormatRegistry $formats;
 
-    private $openapi;
     private $options = [
         'additionalParameters'       => false,
         'beforeHandler'              => null,
@@ -44,35 +46,20 @@ class OpenApiValidation
         'routePrefix'                => null,
     ];
 
-    /** @var Validator */
-    private $validator;
-    /** @var FormatResolver */
-    private $formatResolver;
-
-    /** @var array<string, array>|null Raw path items keyed by path, when the schema was given as an array */
-    private ?array $rawPaths;
-    /** @var array<string, array<string, string>>|null Spec paths keyed by method and normalized path template */
-    private ?array $routePathIndex = null;
-
-    /** @var array<string, \stdClass> Schema object cache keyed by md5 of raw schema */
-    private static array $jsonSchemaObjectCache = [];
-    /** @var array<string, array> Schema array cache keyed by md5 of raw schema */
-    private static array $jsonSchemaArrayCache = [];
-    /** @var array<string, array> Cached getFormats() results keyed by schema hash */
-    private static array $schemaFormatsCache = [];
-
     /**
      * @param string|array $schema
      * @param array        $options
      */
     public function __construct($schema, array $options = [])
     {
+        if (! extension_loaded('openapi_validation')) {
+            throw new ExtensionNotLoadedException();
+        }
         if (is_string($schema) && ! file_exists($schema)) {
             throw new FileNotFoundException($schema);
         }
-        $this->openapi  = new OpenApiReader($schema);
-        $this->rawPaths = is_array($schema) ? ($schema['paths'] ?? []) : null;
-        $allOptions     = array_keys($this->options);
+        $this->spec = is_array($schema) ? Spec::fromArray($schema) : Spec::fromFile($schema); // cached by the extension for the life of the process
+        $allOptions = array_keys($this->options);
 
         foreach ($options as $option => $value) {
             if (in_array($option, $allOptions)) {
@@ -82,18 +69,21 @@ class OpenApiValidation
             }
         }
 
-        $this->validator = new Validator();
-        $this->validator->setMaxErrors(99);
-
-        $this->formatResolver = $this->validator->parser()->getFormatResolver();
-
-        // Password validator only checks that it's a string, as format=password only is a hint to the UI
-        $this->formatResolver->register('string', 'password', new OpenApiValidation\Formats\PasswordValidator());
+        $this->formats = new FormatRegistry($this->spec, (bool) $this->options['missingFormatException']);
     }
 
-    public function addFormat(string $type, string $name, \Opis\JsonSchema\Format $format)
+    /**
+     * A document is parsed once per file and process; each middleware gets its own formats.
+     */
+    /**
+     * Adds a validator for a format.
+     *
+     * @param object|callable $format An object with a validate($data): bool method (such as a
+     *                                Formats\Format), or a callable taking the value
+     */
+    public function addFormat(string $type, string $name, object|callable $format)
     {
-        $this->formatResolver->register($type, $name, $format);
+        $this->formats->add($type, $name, $format);
     }
 
     /**
@@ -110,7 +100,7 @@ class OpenApiValidation
         $routeUri       = $this->getRouteUriWithoutPrefix($request);
         $path           = null !== $routeUri
             ? $this->getPathFromRoute($request->route(), $routeUri, $method, $pathParameters)
-            : $this->openapi->getPathFromUri($request->getRequestUri(), $method, $pathParameters);
+            : $this->getPathFromUri($request->getRequestUri(), $method, $pathParameters);
 
         // If cors preflight request, dont do anything
         if ('options' == $method && $request->hasHeader('Access-Control-Request-Method')) {
@@ -169,6 +159,22 @@ class OpenApiValidation
     }
 
     /**
+     * Match the request URI against every path in the spec, retrying without leading segments to skip a base path.
+     *
+     * @param array<string, mixed> $pathParameters Filled with the path parameter values, keyed by their name in the spec
+     */
+    private function getPathFromUri(string $uri, string $method, array &$pathParameters): ?string
+    {
+        $found = $this->spec->findPath($uri, $method);
+        if (null === $found) {
+            return null;
+        }
+        $pathParameters = $found['parameters'];
+
+        return $found['path'];
+    }
+
+    /**
      * The matched route's URI relative to the `routePrefix` option, e.g. `/products/{id}` for `api/products/{id}`.
      *
      * Returns null when the route lookup doesn't apply: the option isn't set, the request has no
@@ -207,64 +213,34 @@ class OpenApiValidation
     /**
      * Resolve the OpenAPI path from the matched Laravel route instead of the request URI.
      *
-     * OpenApiReader::getPathFromUri() parses every path template in the spec until one matches,
-     * whereas the matched route maps straight to its path through an index. A route with no
-     * counterpart in the spec returns null rather than falling back to getPathFromUri(): the route
-     * already identifies the endpoint, so a URI scan could only find nothing or another endpoint's path.
+     * Matching the URI tries every path template in the spec until one matches, whereas the
+     * matched route maps straight to its path through an index. A route with no counterpart in
+     * the spec returns null rather than falling back to URI matching: the route already identifies
+     * the endpoint, so a URI scan could only find nothing or another endpoint's path.
      *
      * @param array<string, string> $pathParameters Filled with the path parameter values, keyed by their name in the spec
      */
     private function getPathFromRoute(Route $route, string $routeUri, string $method, array &$pathParameters): ?string
     {
-        $path = $this->getRoutePathIndex()[$method][self::normalizePathTemplate($routeUri)] ?? null;
-        if (null === $path) {
+        $found = $this->spec->findRoutePath($routeUri, $method);
+        if (null === $found) {
             return null;
         }
 
         // The route and the spec may name their placeholders differently, so pair them by position
-        preg_match_all('/\{([^}]+)\}/', $path, $specNames);
         foreach ($route->parameterNames() as $position => $name) {
             $value = $route->originalParameter($name);
-            if (isset($specNames[1][$position]) && null !== $value) {
-                $pathParameters[$specNames[1][$position]] = $value;
+            if (isset($found['names'][$position]) && null !== $value) {
+                $pathParameters[$found['names'][$position]] = $value;
             }
         }
 
-        return $path;
-    }
-
-    /**
-     * @return array<string, array<string, string>> Spec paths keyed by method and normalized path template
-     */
-    private function getRoutePathIndex(): array
-    {
-        if (null !== $this->routePathIndex) {
-            return $this->routePathIndex;
-        }
-
-        // Read the raw paths when possible; OpenApiReader::getPaths() resolves every $ref in the spec
-        $this->routePathIndex = [];
-        foreach ($this->rawPaths ?? $this->openapi->getPaths() as $path => $pathItem) {
-            $normalizedPath = self::normalizePathTemplate($path);
-            foreach (array_keys($pathItem) as $method) {
-                $this->routePathIndex[$method][$normalizedPath] ??= $path;
-            }
-        }
-
-        return $this->routePathIndex;
-    }
-
-    /**
-     * Strip placeholder names, so `/products/{id}` and `/products/{productId?}` both become `/products/{}`.
-     */
-    private static function normalizePathTemplate(string $path): string
-    {
-        return preg_replace('/\{[^}]+\}/', '{}', $path);
+        return $found['path'];
     }
 
     public function validateSecurity(string $path, string $method, Request $request)
     {
-        $securityRequirements = $this->openapi->getOperationSecurity($path, $method);
+        $securityRequirements = $this->spec->security($path, $method);
         if (! count($securityRequirements)) {
             return null;
         }
@@ -274,27 +250,27 @@ class OpenApiValidation
         // Check if request has provided any credentials
         foreach ($securityRequirements as $requirement) {
             foreach ($requirement as $name => $scopes) {
-                $securitySceme = $this->openapi->getSecurityScheme($name);
-                switch ($securitySceme->type) {
+                $securityScheme = $this->spec->securityScheme($name) ?? [];
+                switch ($securityScheme['type'] ?? null) {
                     case 'http':
                         $authorizationHeader = $request->header('Authorization', false);
                         if ($authorizationHeader) {
                             // Remove basic or bearer
-                            $token = str_replace(ucwords($securitySceme->scheme) . ' ', '', $authorizationHeader);
+                            $token = str_replace(ucwords($securityScheme['scheme'] ?? '') . ' ', '', $authorizationHeader);
                             return $callback($request, 'http', $token, $scopes);
                         }
                         break;
                     case 'apiKey':
                         $token = false;
-                        switch ($securitySceme->in) {
+                        switch ($securityScheme['in'] ?? null) {
                             case 'query':
-                                $token = $request->query($securitySceme->name, false);
+                                $token = $request->query($securityScheme['name'], false);
                                 break;
                             case 'header':
-                                $token = $request->header($securitySceme->name, false);
+                                $token = $request->header($securityScheme['name'], false);
                                 break;
                             case 'cookie':
-                                $token = $request->cookie($securitySceme->name, false);
+                                $token = $request->cookie($securityScheme['name'], false);
                                 break;
                         }
                         if ($token) {
@@ -309,411 +285,125 @@ class OpenApiValidation
 
     public function validateResponseHeaders($response, string $path, string $method): array
     {
-        $code           = $response->getStatusCode();
-        $responseObject = $this->openapi->getOperationResponse($path, $method, $code);
-        if (null === $responseObject) { // Not in file
-            return [];
-        }
-        $headersSpecifications = $responseObject->getHeaders();
-        $responseHeaders       = $response->headers->all();
+        $result = $this->spec->validateResponseHeaders(
+            $path,
+            $method,
+            $response->getStatusCode(),
+            $response->headers->all(),
+            $this->options,
+            $this->formats
+        );
 
-        // https://swagger.io/specification/#responseObject
-        // - If a response header is defined with the name "Content-Type", it SHALL be ignored.
-        // Build a normalised map of spec headers (lowercase name => ['name' => original, 'header' => obj])
-        // in one pass, avoiding repeated mb_strtolower calls on the same names later.
-        $normSpecHeaders = [];
-        foreach ($headersSpecifications as $headerName => $header) {
-            $normSpecHeaders[mb_strtolower($headerName)] = ['name' => $headerName, 'header' => $header];
+        // Headers the spec doesn't define, when stripResponseHeaders is on
+        foreach ($result['remove'] as $headerName) {
+            $response->headers->remove($headerName);
         }
 
-        // If stripResponseHeaders is true, remove additional headers
-        if ($this->options['stripResponseHeaders']) {
-            foreach ($responseHeaders as $headerName => $headerValue) {
-                $normalizedHeaderName = mb_strtolower($headerName);
-                if ('content-type' != $normalizedHeaderName && ! isset($normSpecHeaders[$normalizedHeaderName])) {
-                    $response->headers->remove($headerName);
-                }
-            }
-        }
-
-        // No specification for headers means any header allowed, skip the check
-        if (empty($headersSpecifications)) {
-            return [];
-        }
-
-        $normalizedResponseHeaders = [];
-        foreach ($responseHeaders as $headerName => $values) {
-            $normalizedHeaderName = mb_strtolower($headerName);
-            // TODO Fix support if $values has many elements
-            if ('content-type' != $normalizedHeaderName) {
-                $normalizedResponseHeaders[$normalizedHeaderName] = is_array($values) ? $values[0] : $values;
-            }
-        }
-        $properties = [];
-        foreach ($normSpecHeaders as $normHeaderName => $entry) {
-            $properties[] = Property::fromHeader($entry['name'], $entry['header'], $normalizedResponseHeaders[$normHeaderName] ?? null);
-        }
-        return $this->validateProperties($properties);
+        return $result['errors'];
     }
 
     public function validateResponseBody(&$response, string $path, string $method): array
     {
-        $errors           = [];
-        $responseBodyData = json_decode($response->getContent(), true);
-        $code             = $response->getStatusCode();
-        $mediaType        = $this->getMediaType($response);
-        $responseObject   = $this->openapi->getOperationResponse($path, $method, $code);
-        if (null === $responseObject) { // Not in file
-            return [];
-        }
-        $responseSchema = $responseObject->getContent($mediaType)->schema ?? null;
-        if (null === $responseSchema) {
-            $mediaType      = $responseObject->getDefaultMediaType();
-            $responseSchema = $responseObject->getContent($mediaType)->schema;
-        }
-        if ($mediaType !== 'application/json') { // not supposed to be a json response. can't validate reliably.
-            return [];
-        }
-        if (null === $responseBodyData && $responseSchema) {
-            return [['name' => 'responseBody', 'code' => 'error_required']];
-        }
-        if ($this->options['stripResponse']) {
-            $responseSchema = JsonHelper::additionalProperties($responseSchema, false);
-        }
-        $responseBodyDataJson = json_encode($responseBodyData, JSON_PRESERVE_ZERO_FRACTION);
-        if (is_string($responseBodyDataJson)) {
-            $errors = $this->validateObject($responseSchema, $responseBodyDataJson);
-        }
-        if ($this->options['stripResponse']) {
-            $notAdditionalOrNullErrors = [];
-            foreach ($errors as $error) {
-                if ('error_additional' == $error['code'] || 'error_additionalProperties' == $error['code']) {
-                    if (null !== $error['name'] && isset($error['properties'])) {
-                        // Build full path: error name + each property
-                        $basePath = explode('.', $error['name']);
-                        foreach ($error['properties'] as $prop) {
-                            $fullPath         = array_merge($basePath, [$prop]);
-                            $responseBodyData = JsonHelper::remove($responseBodyData, $fullPath);
-                        }
-                    } elseif (null !== $error['name']) {
-                        $responseBodyData = JsonHelper::remove($responseBodyData, explode('.', $error['name']));
-                    } elseif (isset($error['properties'])) {
-                        // Handle case where error name is null but we have properties list
-                        foreach ($error['properties'] as $prop) {
-                            $responseBodyData = JsonHelper::remove($responseBodyData, [$prop]);
-                        }
-                    }
-                } elseif ('error_type' == $error['code'] && 'null' == $error['type'] && null === $error['value']) {
-                    $responseBodyData = JsonHelper::remove($responseBodyData, explode('.', $error['name']));
-                } else {
-                    $notAdditionalOrNullErrors[] = $error;
-                }
-            }
-            $errors = $notAdditionalOrNullErrors;
+        $result = $this->spec->validateResponseBody(
+            $path,
+            $method,
+            $response->getStatusCode(),
+            $this->getMediaType($response),
+            (string) $response->getContent(),
+            $this->options,
+            $this->formats
+        );
+
+        // The body without additional properties, when stripResponse is on
+        if (null !== $result['body']) {
             if ($response instanceof JsonResponse) {
-                $response->setData($responseBodyData);
+                $response->setData(json_decode($result['body']));
             } else {
-                $response->setContent(json_encode($responseBodyData, JSON_PRESERVE_ZERO_FRACTION));
+                $response->setContent($result['body']);
             }
         }
-        return $errors;
+
+        return $result['errors'];
     }
 
     public function validateRequest(Request &$request, string $path, string $method, array $pathValues): array
     {
-        $errors          = [];
-        $parameters      = $this->openapi->getOperationParameters($path, $method);
-        $request         = $this->deserialize($request, $pathValues, $parameters);
-        $values          = ['path' => $pathValues];
-        $values['query'] = $request->query->all();
-
-        if (! $this->options['additionalParameters']) {
-            $errors = array_merge($errors, $this->checkAdditionalParamters($parameters, $values));
-        }
-        if ($this->options['setDefaultParameters']) {
-            $request         = $this->setDefaultParamterValues($parameters, $request, $values);
-            $values['query'] = $request->query->all();
-        }
-
-        $properties = [];
-        foreach ($parameters as $p) {
-            if ($p->in === 'header') {
-                $value        = $request->header($p->name);
-                $properties[] = Property::fromParameter($p, $value ?? null);
-            } else {
-                $properties[] = Property::fromParameter($p, $values[$p->in][$p->name] ?? null);
-            }
+        $result = $this->spec->validateParameters(
+            $path,
+            $method,
+            $pathValues,
+            $request->query->all(),
+            $request->headers->all(),
+            $this->options,
+            $this->formats
+        );
+        // Delimited values split by their style, and defaults when setDefaultParameters is on
+        if (null !== $result['query']) {
+            $request->query->replace($result['query']);
         }
 
-        $errors          = array_merge($errors, $this->validateProperties($properties));
-        $requestBody     = $this->openapi->getOperationRequestBody($path, $method);
         $requestBodyData = $request->isJson() ? $request->json()->all() : $request->all();
         $mediaType       = $this->getMediaType($request);
 
         // Check if request body is truly empty (no content was provided)
-        $hasRequestBody = !empty($request->getContent());
-        if (!$hasRequestBody && $request->isJson()) {
+        $hasRequestBody = ! empty($request->getContent());
+        if (! $hasRequestBody && $request->isJson()) {
             $requestBodyData = null;
         }
 
-        if ($requestBody && $requestMediaType = $requestBody->getContent($mediaType)) {
-            if (null === $requestBodyData && $requestBody->required) {
-                $errors[] = ['name' => 'requestBody', 'code' => 'error_required'];
-            } elseif (null !== $requestBodyData && $this->isJsonMediaType($mediaType)) {
-                if (empty($requestBodyData)) {
-                    // We don't know if the empty request body was an array [] or a object {}, both are decoded to [] by json_decode
-                    $requestBodyData = $request->getContent();
-                } else {
-                    $requestBodyData = json_encode($requestBodyData, JSON_PRESERVE_ZERO_FRACTION);
-                }
-                $errors = array_merge($errors, $this->validateObject($requestMediaType->schema, $requestBodyData));
-            } elseif ('multipart/form-data' === $mediaType
-                || 'application/x-www-form-urlencoded' === $mediaType) {
-                $errors = array_merge($errors, $this->validateFormData($requestMediaType->schema, $requestMediaType->encoding, $request));
-            }
-        }
-        return $errors;
-    }
-
-    private function checkFormat(string $type, string $format)
-    {
-        if (null === $this->formatResolver->resolve($format, $type)) {
-            try {
-                $this->formatResolver->register($type, $format, new OpenApiValidation\Formats\RespectValidator($format));
-            } catch (Exception $e) {
-                if ($this->options['missingFormatException']) {
-                    throw new MissingFormatException($type, $format);
-                }
-            }
-        }
-    }
-
-    private function deserialize(Request $request, array &$pathValues, array $parameters): Request
-    {
-        foreach ($parameters as $parameter) {
-            $schema = $parameter->schema;
-            if (! in_array($schema->type, ['array', 'object'])) {
-                continue;
-            }
-            $name = $parameter->name;
-            if ('query' === $parameter->in) {
-                $queryParams = $request->query->all();
-                if (is_string($queryParams[$name] ?? null)) {
-                    $queryParams[$name] = $this->styleValue(
-                        $parameter->in,
-                        $parameter->style,
-                        $parameter->explode,
-                        $queryParams[$name]
-                    );
-                    $request->query->replace($queryParams);
-                }
-            }
-        }
-        return $request;
-    }
-
-    private function styleValue(string $in, string $style, bool $explode, string $value)
-    {
-        switch ($in) {
-            case 'query':
-                switch ($style) {
-                    case 'form':
-                        return ! $explode ? explode(',', $value) : $value;
-                    case 'spaceDelimited':
-                        return explode(' ', $value);
-                    case 'pipeDelimited':
-                        return explode('|', $value);
-                }
-        }
-        return $value;
-    }
-
-    private function validateProperties(array $properties): array
-    {
-        $errors = [];
-        foreach ($properties as $property) {
-            if (isset($property->schema->type, $property->schema->format)) {
-                $type = $property->schema->type;
-                $type = is_array($type) ? current($type) : $type;
-                $this->checkFormat($type, $property->schema->format);
-            }
+        $json = null;
+        if (null !== $requestBodyData && null !== $mediaType && $this->isJsonMediaType($mediaType)) {
+            // We don't know if the empty request body was an array [] or a object {}, both are decoded to [] by json_decode
+            $json = empty($requestBodyData)
+                ? $request->getContent()
+                : json_encode($requestBodyData, JSON_PRESERVE_ZERO_FRACTION);
         }
 
-        foreach ($properties as $property) {
-            if (null === $property->value) {
-                if ($property->required) {
-                    $err = [
-                        'name' => $property->name,
-                        'code' => 'error_required',
-                        'in'   => $property->in,
-                    ];
-                    $errors[] = $err;
-                }
-                continue;
-            }
-            try {
-                $value  = is_scalar($property->value)
-                    ? $property->value
-                    : json_decode(json_encode($property->value, JSON_PRESERVE_ZERO_FRACTION));
-                $result = $this->validator->validate($value, $property->schema);
-            } catch (Exception $e) {
-            }
-            if (isset($result) && $result->hasError()) {
-                $error = $this->parseErrors($result->error(), $property->name, $property->in, $property);
-
-                foreach ($error as $parsedError) {
-                    // As all query param values are strings type errors should be discarded
-                    $discard = false;
-                    if ('query' === $parsedError['in']
-                        && 'error_type' === $parsedError['code']
-                        && 'string' === $parsedError['type']) {
-                        if ('integer' === $parsedError['expected']
-                            && preg_match('/^[0-9]$/', $parsedError['value'])) {
-                            $discard = true;
-                        } elseif ('boolean' === $parsedError['expected']
-                            && in_array(mb_strtolower($parsedError['value']), ['0', '1', 'true', 'false'])) {
-                            $discard = true;
-                        }
-                    }
-                    if (! $discard) {
-                        $errors[] = $parsedError;
-                    }
+        $form  = [];
+        $files = [];
+        if ('multipart/form-data' === $mediaType || 'application/x-www-form-urlencoded' === $mediaType) {
+            $form = $request->all();
+            foreach ($request->allFiles() as $name => $file) {
+                $file = is_array($file) ? reset($file) : $file;
+                if ($file instanceof UploadedFile) {
+                    $files[$name] = $file->getClientMimeType();
                 }
             }
         }
 
-        return $errors;
-    }
+        $bodyErrors = $this->spec->validateRequestBody(
+            $path,
+            $method,
+            $mediaType,
+            null !== $requestBodyData,
+            is_string($json) ? $json : null,
+            $form,
+            $files,
+            $this->options,
+            $this->formats
+        );
 
-    private function validateObject(array $schema, string $value): array
-    {
-        $errors   = [];
-        $cacheKey = md5(json_encode($schema));
-
-        if (!isset(self::$schemaFormatsCache[$cacheKey])) {
-            self::$schemaFormatsCache[$cacheKey] = SchemaHelper::getFormats($schema);
-        }
-        foreach (self::$schemaFormatsCache[$cacheKey] as $f) {
-            $this->checkFormat($f['type'], $f['format']);
-        }
-
-        if (!isset(self::$jsonSchemaObjectCache[$cacheKey])) {
-            $converted = SchemaHelper::openApiToJsonSchema($schema);
-            self::$jsonSchemaObjectCache[$cacheKey] = json_decode(json_encode($converted, JSON_PRESERVE_ZERO_FRACTION));
-        }
-
-        try {
-            $value  = json_decode($value);
-            $result = $this->validator->validate($value, self::$jsonSchemaObjectCache[$cacheKey]);
-        } catch (Exception $e) {
-            return [[
-                'name'    => 'server',
-                'code'    => 'error_server',
-                'message' => $e->getMessage(),
-            ]];
-        }
-        if ($result->hasError()) {
-            return $this->parseErrors($result->error(), null, 'body');
-        }
-        return $errors;
-    }
-
-    private function validateFormData(array $schema, array $encoding, Request $request): array
-    {
-        $errors        = [];
-        $formData      = $request->all();
-        $properties    = [];
-        $uploadedFiles = $request->allFiles();
-        $cacheKey      = md5(json_encode($schema));
-        if (!isset(self::$jsonSchemaArrayCache[$cacheKey])) {
-            self::$jsonSchemaArrayCache[$cacheKey] = SchemaHelper::openApiToJsonSchema($schema);
-        }
-        $schema = self::$jsonSchemaArrayCache[$cacheKey];
-        foreach ($schema['properties'] as $name => $property) {
-            if (isset($property['format']) && in_array($property['format'], ['binary', 'base64'])) {
-                if (in_array($name, $schema['required'] ?? []) && ! isset($uploadedFiles[$name])) {
-                    $errors[] = ['name' => $name, 'code' => 'error_required'];
-                } elseif ($uploaded = $uploadedFiles[$name] ?? null) {
-                    if (isset($encoding[$name]) && ! $encoding[$name]->hasContentType($uploaded->getClientMimeType())) {
-                        $types    = $encoding[$name]->contentTypes;
-                        $errors[] = [
-                            'name'     => $name,
-                            'code'     => 'error_content_type',
-                            'expected' => 1 === count($types) ? $types[0] : $types,
-                            'type'     => $uploaded->getClientMimeType(),
-                        ];
-                    }
-                }
-            } else {
-                $properties[] = new Property(
-                    $name,
-                    'form-data',
-                    in_array($name, $schema['required'] ?? []),
-                    $property,
-                    $formData[$name] ?? null
-                );
-            }
-        }
-        if (count($properties)) {
-            $errors = array_merge($errors, $this->validateProperties($properties));
-        }
-        return $errors;
-    }
-
-    private function checkAdditionalParamters(array $parameters, array $values): array
-    {
-        $errors  = [];
-        $defined = ['path' => [], 'query' => [], 'header' => [], 'cookie' => []];
-        foreach ($parameters as $p) {
-            $defined[$p->in][$p->name] = true;
-        }
-        foreach ($values as $in => $map) {
-            foreach ($map as $name => $value) {
-                if (! isset($defined[$in][$name])) {
-                    $errors[] = [
-                        'name' => $name,
-                        'code' => 'error_additional',
-                        'in'   => $in,
-                    ];
-                }
-            }
-        }
-        return $errors;
-    }
-
-    private function setDefaultParamterValues(array $parameters, Request $request, array $values): Request
-    {
-        foreach ($parameters as $parameter) {
-            if ('query' == $parameter->in && ! isset($values['query'][$parameter->name]) && isset($parameter->name, $parameter->schema->default)) {
-                $values['query'][$parameter->name] = $parameter->schema->default;
-            }
-        }
-        $request->query->replace($values['query']);
-        return $request;
+        return array_merge($result['errors'], $bodyErrors);
     }
 
     private function setExampleResponse(Request $request, $response, string $path, string $method)
     {
-        if ($responseObject = $this->openapi->getOperationResponse($path, $method)) {
-            $requestBodyData = $request->isJson() ? $request->json()->all() : $request->all();
-            if (null === $mediaType = $this->getMediaType($request)) {
-                $mediaType = $responseObject->getDefaultMediaType();
-            }
-            $exampleResponseBodyData = $responseObject->getContent($mediaType)->getExample() ?? [];
-            if (null !== $requestBodyData && ! isset($exampleResponseBodyData[0])) {
-                // If the request is a post or put, merge the request data to the example if the example is an object,
-                // just to make the dummy data a bit more like in real life
-                $exampleResponseBodyData = array_merge($exampleResponseBodyData, $requestBodyData);
-            }
-
-            $content    = json_encode($exampleResponseBodyData, JSON_PRESERVE_ZERO_FRACTION);
-            $statusCode = is_numeric($responseObject->statusCode) ? intval($responseObject->statusCode) : 200;
-
-            return new JsonResponse($exampleResponseBodyData, $statusCode, [
-                'Content-Type' => $mediaType . ';charset=utf-8',
-            ]);
+        $example = $this->spec->exampleResponse($path, $method, $this->getMediaType($request));
+        if (null === $example) {
+            return $response;
         }
-        return $response;
+
+        $requestBodyData         = $request->isJson() ? $request->json()->all() : $request->all();
+        $exampleResponseBodyData = $example['example'];
+        if (is_array($exampleResponseBodyData) && ! isset($exampleResponseBodyData[0])) {
+            // If the request is a post or put, merge the request data to the example if the example is an object,
+            // just to make the dummy data a bit more like in real life
+            $exampleResponseBodyData = array_merge($exampleResponseBodyData, $requestBodyData);
+        }
+
+        return new JsonResponse($exampleResponseBodyData, $example['status'], [
+            'Content-Type' => $example['mediaType'] . ';charset=utf-8',
+        ]);
     }
 
     private function error(int $code, string $message, array $errors = [])
@@ -731,56 +421,6 @@ class OpenApiValidation
         }
 
         return new JsonResponse($json, $code);
-    }
-
-    private function parseErrors(ValidationError $error, $name = null, $in = null, ?Property $property = null): array
-    {
-        $errors = [];
-        if ($error->subErrors()) {
-            foreach ($error->subErrors() as $subError) {
-                $errors = array_merge($errors, $this->parseErrors($subError, $name, $in));
-            }
-        } else {
-            if ($error->data()->fullPath()) {
-                $name = trim($name . '.' . implode('.', $error->data()->fullPath()), '.');
-            }
-            $err = [
-                'name'  => $name,
-                'code'  => 'error_' . $error->keyword(),
-                'value' => $error->data()->value(),
-            ];
-            if ($in) {
-                $err['in'] = $in;
-            }
-            foreach ($error->args() as $attr => $value) {
-                $err[$attr] = $value;
-            }
-            if ('error_required' == $err['code']) {
-                $err['name'] .= ($err['name'] && mb_strlen($err['name'])) ? '.' . array_shift($err['missing']) : array_shift($err['missing']);
-                unset($err['missing'], $err['value']);
-            }
-            if ('error_enum' == $err['code'] && isset($property->schema->enum)) {
-                $err['expected'] = $property->schema->enum;
-            }
-            if ('error_' . '$' . 'schema' == $err['code']) {
-                // This is a quickfix as the opis/json-schema wont give any other error message
-                // There should not be any other reason this error_$schema occurs
-                $err['code'] = 'error_additional';
-                unset($err['schema']);
-            }
-            if (isset($err['expected']) && ! isset($err['used']) && isset($err['type'])) {
-                $err['used'] = $err['type'];
-            }
-            // As the request body is parsed as an array, empty object and empty array will both be []
-            // Remove these errors
-            if (! $this->options['strictEmptyArrayValidation']) {
-                if ('error_type' == $err['code'] && empty($err['value']) && 'object' == $err['expected'] && 'array' == $err['type']) {
-                    return [];
-                }
-            }
-            $errors[] = $err;
-        }
-        return $errors;
     }
 
     private function getMediaType($message): ?string

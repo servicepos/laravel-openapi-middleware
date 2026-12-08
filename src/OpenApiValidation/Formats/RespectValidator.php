@@ -4,7 +4,6 @@
 namespace C1st\Middleware\OpenApiValidation\Formats;
 
 use Exception;
-use Opis\JsonSchema\Format;
 use Respect\Validation\Validator as v;
 
 class RespectValidator implements Format
@@ -42,7 +41,7 @@ class RespectValidator implements Format
         preg_match_all($pattern, $format, $matches);
         $validator = lcfirst(str_replace(' ', '', ucwords(str_replace('-', ' ', $matches['function'][0] ?? ''))));
         $args      = [];
-        foreach (explode(',', $matches['arguments'][0]) as $arg) {
+        foreach (explode(',', $matches['arguments'][0] ?? '') as $arg) {
             $arg = trim($arg, "'");
             if (!mb_strlen($arg)) {
                 continue;
