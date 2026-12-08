@@ -252,7 +252,7 @@ docker run --rm -v "$PWD":/app openapi-validation-dev composer bench
 API_TOKEN=... python3 bench/api.py
 ```
 
-`bench/ab.py` compares the two versions on one server instead. The Customers 1st app reports, outside production, the middleware's own time (validation without the controller) and its PHP-FPM worker's memory in a `Server-Timing` header. Run it once with each version deployed to the same server; after the second run it writes `bench/results/ab.svg` and `ab.md`, with private and shared memory per worker:
+`bench/ab.py` compares the two versions on one server instead. The Customers 1st app reports, outside production and on staging, the middleware's own time (validation without the controller) and its PHP-FPM worker's memory in a `Server-Timing` header. Run it once with each version deployed to the same server; after the second run it writes `bench/results/ab.svg` and `ab.md`, with private and shared memory per worker:
 ```shell
 API_TOKEN=... AB_API=https://staging-api.c1st.com/api python3 bench/ab.py
 ```

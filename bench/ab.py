@@ -8,7 +8,7 @@ Environment:
   AB_API      base URL of the API (default: https://staging-api.c1st.com/api)
   ROUNDS      rounds over every endpoint (default: 15)
 
-The app reports, outside production, a Server-Timing header from its OpenAPIValidatorFactory:
+The app reports, outside production and on staging, a Server-Timing header from its OpenAPIValidatorFactory:
 
   openapi;dur=<ms>;desc="v<version>", openapi-init;dur=<ms>,
   openapi-worker;desc="pid=<pid> anon=<kB> file=<kB>"
