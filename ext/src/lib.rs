@@ -197,9 +197,10 @@ thread_local! {
 impl Spec {
     /// Loads a `.json`, `.yaml` or `.yml` file.
     ///
-    /// Loaded files stay cached in the PHP process (an FPM worker keeps them across requests)
-    /// until the file's modification time or size changes. Each call returns a fork of the cached
-    /// spec, so formats registered on one never reach another.
+    /// The file is compiled once into a cache file that every PHP process on the machine maps
+    /// into memory and shares (see `Document::from_file`). A process keeps its loaded spec across
+    /// requests until the file's modification time or size changes. Each call returns a fork of
+    /// the cached spec, so formats registered on one never reach another.
     pub fn from_file(path: String) -> PhpResult<Self> {
         let stamp = std::fs::metadata(&path).ok().map(|m| (m.modified().ok(), m.len()));
         if let Some(spec) = SPECS.with_borrow(|specs| {
@@ -265,7 +266,10 @@ impl Spec {
 
     /// A security scheme from `components.securitySchemes`, or null.
     pub fn security_scheme(&self, name: String) -> Zval {
-        self.inner.document().security_scheme(&name).map_or_else(Zval::null, to_zval)
+        self.inner
+            .document()
+            .security_scheme(&name)
+            .map_or_else(Zval::null, |scheme| to_zval(&scheme.to_value()))
     }
 
     /// Validates parameters: `['errors' => [...], 'query' => ?array]`, where `query` is the

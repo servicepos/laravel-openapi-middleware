@@ -1,6 +1,6 @@
 //! The middleware's validation steps, on top of a loaded document.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -9,13 +9,11 @@ use serde_json::{json, Map, Value};
 
 use crate::errors::flatten;
 use crate::php::{array_get, array_keys, floatval, intval, is_numeric, loosely_null, to_php_string};
-use crate::schema::{formats, json_remove, openapi_to_json_schema, set_additional_properties};
+use crate::schema::json_remove;
 use crate::spec::{normalize_path_template, template_names, Document, FormatSet, Parameter};
+use crate::tree::Node;
 use crate::validator::{self, Env, Failure};
 use crate::{formats as builtin, Abort, ErrorMap, FormatHost};
-
-/// The `(type, format)` pairs a schema uses.
-type FormatList = Vec<(String, String)>;
 
 /// Options of the middleware that change how validation works.
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,20 +25,15 @@ pub struct Options {
     pub strip_response_headers: bool,
 }
 
-/// A document with the caches validation uses.
+/// A compiled document and the regexes validation compiled.
 ///
-/// [`Spec::fork`] makes a spec that shares the document and caches but has its own formats, so
+/// [`Spec::fork`] makes a spec that shares the document and regexes but has its own formats, so
 /// one loaded document can serve validators with different custom formats.
 pub struct Spec {
     doc: Rc<Document>,
     /// Formats the host validates, by type and name.
     host_formats: RefCell<FormatSet>,
     regexes: Rc<RefCell<HashMap<String, Rc<fancy_regex::Regex>>>>,
-    /// Schemas converted to JSON Schema, by where they are in the document.
-    converted: Rc<RefCell<HashMap<String, Rc<Value>>>>,
-    /// The `(type, format)` pairs each cached schema uses, by the same key.
-    format_lists: Rc<RefCell<HashMap<String, Rc<FormatList>>>>,
-    route_index: Rc<OnceCell<HashMap<String, HashMap<String, String>>>>,
 }
 
 /// The data a parameter is read from.
@@ -84,22 +77,22 @@ pub struct ResponseHeaderResult {
     pub remove: Vec<String>,
 }
 
-struct Property {
+struct Property<'a> {
     name: String,
     location: String,
     required: bool,
-    schema: Value,
+    schema: Option<&'a Node>,
     value: Option<Value>,
 }
 
-impl Property {
+impl<'a> Property<'a> {
     /// `new Property()`: values arrive as strings, so cast them to the schema's scalar type.
-    fn new(name: &str, location: &str, required: bool, schema: Value, value: Option<Value>) -> Self {
+    fn new(name: &str, location: &str, required: bool, schema: Option<&'a Node>, value: Option<Value>) -> Self {
         let value = value.filter(|v| !v.is_null()).map(|v| {
             if loosely_null(&v) {
                 return v;
             }
-            match schema.get("type").and_then(Value::as_str) {
+            match schema.and_then(|s| s.get("type")).and_then(Node::as_str) {
                 Some("integer") if is_numeric(&v) => intval(&v),
                 Some("number") if is_numeric(&v) => floatval(&v),
                 Some("string") if !v.is_string() => Value::String(to_php_string(&v)),
@@ -122,14 +115,8 @@ struct Ctx<'a> {
 }
 
 impl Env for Ctx<'_> {
-    fn resolve_ref(&self, pointer: &str) -> Option<Rc<Value>> {
-        let key = format!("ref:{pointer}");
-        if let Some(found) = self.spec.converted.borrow().get(&key) {
-            return Some(found.clone());
-        }
-        let converted = Rc::new(openapi_to_json_schema(self.spec.doc.pointer(pointer)?));
-        self.spec.converted.borrow_mut().insert(key, converted.clone());
-        Some(converted)
+    fn resolve_ref(&self, pointer: &str) -> Option<&Node> {
+        self.spec.doc.converted(&format!("ref:{pointer}"))
     }
 
     fn regex(&self, pattern: &str) -> Result<Rc<fancy_regex::Regex>, String> {
@@ -161,21 +148,15 @@ impl Spec {
             doc: Rc::new(doc),
             host_formats: RefCell::default(),
             regexes: Rc::default(),
-            converted: Rc::default(),
-            format_lists: Rc::default(),
-            route_index: Rc::default(),
         }
     }
 
-    /// A spec sharing this one's document and caches, without registered formats.
+    /// A spec sharing this one's document and regexes, without registered formats.
     pub fn fork(&self) -> Self {
         Self {
             doc: self.doc.clone(),
             host_formats: RefCell::default(),
             regexes: self.regexes.clone(),
-            converted: self.converted.clone(),
-            format_lists: self.format_lists.clone(),
-            route_index: self.route_index.clone(),
         }
     }
 
@@ -200,26 +181,10 @@ impl Spec {
         Ok(())
     }
 
-    fn converted(&self, key: &str, schema: &Value, strip: bool) -> Rc<Value> {
-        let key = format!("{key}|{strip}");
-        if let Some(found) = self.converted.borrow().get(&key) {
-            return found.clone();
-        }
-        let source = if strip {
-            set_additional_properties(schema, false)
-        } else {
-            schema.clone()
-        };
-        let converted = Rc::new(openapi_to_json_schema(&source));
-        self.converted.borrow_mut().insert(key, converted.clone());
-        converted
-    }
-
     /// The spec path for a Laravel route URI (without prefix), and its placeholder names.
     pub fn find_route_path(&self, route_uri: &str, method: &str) -> Option<(String, Vec<String>)> {
-        let index = self.route_index.get_or_init(|| self.doc.route_index());
-        let path = index.get(method)?.get(&normalize_path_template(route_uri))?;
-        Some((path.clone(), template_names(path)))
+        let path = self.doc.route(method, &normalize_path_template(route_uri))?;
+        Some((path.to_string(), template_names(path)))
     }
 
     pub fn find_path(&self, uri: &str, method: &str) -> Option<(String, IndexMap<String, Value>)> {
@@ -227,14 +192,13 @@ impl Spec {
     }
 
     /// `validateProperties()`.
-    fn validate_properties(&self, host: &dyn FormatHost, properties: &[Property], strict: bool) -> Result<Vec<ErrorMap>, Abort> {
+    fn validate_properties(&self, host: &dyn FormatHost, properties: &[Property<'_>], strict: bool) -> Result<Vec<ErrorMap>, Abort> {
         for p in properties {
-            let ty = match p.schema.get("type") {
-                Some(Value::String(t)) => Some(t.as_str()),
-                Some(Value::Array(list)) => list.first().and_then(Value::as_str),
-                _ => None,
-            };
-            if let (Some(ty), Some(format)) = (ty, p.schema.get("format").and_then(Value::as_str)) {
+            let ty = p.schema.and_then(|s| s.get("type")).and_then(|t| match t.as_str() {
+                Some(t) => Some(t),
+                None => t.item(0).and_then(Node::as_str),
+            });
+            if let (Some(ty), Some(format)) = (ty, p.schema.and_then(|s| s.get("format")).and_then(Node::as_str)) {
                 self.ensure_format(host, ty, format)?;
             }
         }
@@ -252,14 +216,16 @@ impl Spec {
                 }
                 continue;
             };
-            let error = match validator::validate(&ctx, &p.schema, value) {
+            let Some(schema) = p.schema else { continue };
+            let error = match validator::validate(&ctx, schema, value) {
                 Ok(error) => error,
                 Err(Failure::Abort) => return Err(Abort),
                 // The old implementation ignored schemas the validator couldn't parse
                 Err(Failure::Schema(_)) => None,
             };
             let Some(error) = error else { continue };
-            for parsed in flatten(&error, Some(&p.name), Some(&p.location), p.schema.get("enum"), strict) {
+            let enum_values = schema.get("enum").map(Node::to_value);
+            for parsed in flatten(&error, Some(&p.name), Some(&p.location), enum_values.as_ref(), strict) {
                 if !discard_query_type_error(&parsed) {
                     errors.push(parsed);
                 }
@@ -268,38 +234,21 @@ impl Spec {
         Ok(errors)
     }
 
-    /// `validateObject()`: validates JSON against an OpenAPI schema.
-    fn validate_json(
-        &self,
-        host: &dyn FormatHost,
-        key: &str,
-        schema: &Value,
-        json: &Value,
-        strip: bool,
-        strict: bool,
-    ) -> Result<Vec<ErrorMap>, Abort> {
-        let list = self.format_lists.borrow().get(key).cloned();
-        let list = list.unwrap_or_else(|| {
-            let list = Rc::new(formats(schema));
-            self.format_lists.borrow_mut().insert(key.to_string(), list.clone());
-            list
-        });
-        for (ty, format) in list.iter() {
+    /// `validateObject()`: validates JSON against the compiled schema of a request or response
+    /// body, by its key.
+    fn validate_json(&self, host: &dyn FormatHost, key: &str, json: &Value, strip: bool, strict: bool) -> Result<Vec<ErrorMap>, Abort> {
+        for (ty, format) in self.doc.format_list(key) {
             self.ensure_format(host, ty, format)?;
         }
-        let converted = self.converted(key, schema, strip);
+        let Some(converted) = self.doc.converted(&format!("{key}|{strip}")) else {
+            return Ok(vec![server_error(format!("The schema for {key} was not compiled"))]);
+        };
         let ctx = Ctx { spec: self, host };
-        match validator::validate(&ctx, &converted, json) {
+        match validator::validate(&ctx, converted, json) {
             Ok(None) => Ok(Vec::new()),
             Ok(Some(error)) => Ok(flatten(&error, None, Some("body"), None, strict)),
             Err(Failure::Abort) => Err(Abort),
-            Err(Failure::Schema(message)) => {
-                let mut err = Map::new();
-                err.insert("name".into(), json!("server"));
-                err.insert("code".into(), json!("error_server"));
-                err.insert("message".into(), json!(message));
-                Ok(vec![err])
-            }
+            Err(Failure::Schema(message)) => Ok(vec![server_error(message)]),
         }
     }
 
@@ -319,13 +268,14 @@ impl Spec {
 
         // deserialize(): split delimited query values of array and object parameters
         for p in &parameters {
-            if p.location != "query" || !matches!(p.schema.get("type").and_then(Value::as_str), Some("array" | "object")) {
+            let ty = p.schema.and_then(|s| s.get("type")).and_then(Node::as_str);
+            if p.location != "query" || !matches!(ty, Some("array" | "object")) {
                 continue;
             }
-            if let Some(Value::String(raw)) = array_get(&query, &p.name) {
+            if let Some(Value::String(raw)) = array_get(&query, p.name) {
                 let styled = style_value(p, raw);
-                if &styled != array_get(&query, &p.name).unwrap_or(&Value::Null) {
-                    set_query(&mut query, &p.name, styled);
+                if &styled != array_get(&query, p.name).unwrap_or(&Value::Null) {
+                    set_query(&mut query, p.name, styled);
                     changed = true;
                 }
             }
@@ -337,11 +287,11 @@ impl Spec {
         }
         if options.set_default_parameters {
             for p in &parameters {
-                if p.location != "query" || array_get(&query, &p.name).is_some_and(|v| !v.is_null()) {
+                if p.location != "query" || array_get(&query, p.name).is_some_and(|v| !v.is_null()) {
                     continue;
                 }
-                if let Some(default) = p.schema.get("default").filter(|d| !d.is_null()) {
-                    set_query(&mut query, &p.name, default.clone());
+                if let Some(default) = p.schema.and_then(|s| s.get("default")).filter(|d| !d.is_null()) {
+                    set_query(&mut query, p.name, default.to_value());
                     changed = true;
                 }
             }
@@ -350,13 +300,13 @@ impl Spec {
         let properties: Vec<Property> = parameters
             .iter()
             .map(|p| {
-                let value = match p.location.as_str() {
+                let value = match p.location {
                     "header" => values.headers.get(&p.name.to_lowercase()).and_then(first_header_value),
-                    "path" => values.path.get(&p.name).cloned(),
-                    "query" => array_get(&query, &p.name).cloned(),
+                    "path" => values.path.get(p.name).cloned(),
+                    "query" => array_get(&query, p.name).cloned(),
                     _ => None,
                 };
-                Property::new(&p.name, &p.location, p.required, p.schema.clone(), value)
+                Property::new(p.name, p.location, p.required, p.schema, value)
             })
             .collect();
         errors.extend(self.validate_properties(host, &properties, options.strict_empty_array)?);
@@ -379,13 +329,13 @@ impl Spec {
         let Some(request_body) = self.doc.request_body(path, method) else {
             return Ok(Vec::new());
         };
-        let Some(content) = request_body.get("content").and_then(Value::as_object) else {
+        let Some(content) = request_body.get("content").filter(|c| c.is_object()) else {
             return Ok(Vec::new());
         };
         // RequestBody::getContent(): the request's media type, or else the first one
-        let (media_key, media) = match body.media_type.and_then(|m| content.get_key_value(m)) {
+        let (media_key, media) = match body.media_type.and_then(|m| content.get(m).map(|media| (m, media))) {
             Some(found) => found,
-            None => match content.iter().next() {
+            None => match content.entries().next() {
                 Some(first) => first,
                 None => return Ok(Vec::new()),
             },
@@ -393,8 +343,7 @@ impl Spec {
         if media.is_null() {
             return Ok(Vec::new());
         }
-        let required = request_body.get("required").and_then(Value::as_bool).unwrap_or(false);
-        let schema = media.get("schema").cloned().unwrap_or(Value::Null);
+        let required = request_body.get("required").and_then(Node::as_bool).unwrap_or(false);
         let media_type = body.media_type.unwrap_or_default();
 
         if !body.present && required {
@@ -406,11 +355,11 @@ impl Spec {
         if body.present && is_json_media_type(media_type) {
             let data = body.json.and_then(|j| serde_json::from_str(j).ok()).unwrap_or(Value::Null);
             let key = format!("request:{path}:{method}:{media_key}");
-            return self.validate_json(host, &key, &schema, &data, false, options.strict_empty_array);
+            return self.validate_json(host, &key, &data, false, options.strict_empty_array);
         }
         if media_type == "multipart/form-data" || media_type == "application/x-www-form-urlencoded" {
             let key = format!("form:{path}:{method}:{media_key}");
-            return self.validate_form_data(host, &key, &schema, media.get("encoding"), &body, options);
+            return self.validate_form_data(host, &key, media.get("encoding"), &body, options);
         }
         Ok(Vec::new())
     }
@@ -419,27 +368,27 @@ impl Spec {
         &self,
         host: &dyn FormatHost,
         key: &str,
-        schema: &Value,
-        encoding: Option<&Value>,
+        encoding: Option<&Node>,
         body: &RequestBody<'_>,
         options: Options,
     ) -> Result<Vec<ErrorMap>, Abort> {
-        let schema = self.converted(key, schema, false);
+        let Some(schema) = self.doc.converted(&format!("{key}|false")) else {
+            return Ok(vec![server_error(format!("The schema for {key} was not compiled"))]);
+        };
         let required: Vec<&str> = schema
             .get("required")
-            .and_then(Value::as_array)
             .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
+            .flat_map(Node::items)
+            .filter_map(Node::as_str)
             .collect();
         let mut errors = Vec::new();
         let mut properties = Vec::new();
-        for (name, property) in schema.get("properties").and_then(Value::as_object).into_iter().flatten() {
-            let is_file = matches!(property.get("format").and_then(Value::as_str), Some("binary" | "base64"));
+        for (name, property) in schema.get("properties").into_iter().flat_map(Node::entries) {
+            let is_file = matches!(property.get("format").and_then(Node::as_str), Some("binary" | "base64"));
             if is_file {
                 let mime = body.files.get(name);
                 match mime {
-                    None if required.contains(&name.as_str()) => {
+                    None if required.contains(&name) => {
                         let mut err = Map::new();
                         err.insert("name".into(), json!(name));
                         err.insert("code".into(), json!("error_required"));
@@ -449,7 +398,7 @@ impl Spec {
                         let content_type = encoding
                             .and_then(|e| e.get(name))
                             .and_then(|e| e.get("contentType"))
-                            .and_then(Value::as_str);
+                            .and_then(Node::as_str);
                         if let Some(content_type) = content_type {
                             let types: Vec<&str> = split_media_types(content_type);
                             let used = to_php_string(mime);
@@ -469,8 +418,8 @@ impl Spec {
                 properties.push(Property::new(
                     name,
                     "form-data",
-                    required.contains(&name.as_str()),
-                    property.clone(),
+                    required.contains(&name),
+                    Some(property),
                     array_get(body.form, name).cloned(),
                 ));
             }
@@ -500,7 +449,7 @@ impl Spec {
         let Some((_, response)) = self.doc.response(path, method, Some(status)) else {
             return Ok(none);
         };
-        let content_map = response.get("content").and_then(Value::as_object);
+        let content_map = response.get("content").filter(|c| c.is_object());
         let mut media_type = media_type.map(str::to_string);
         let mut schema = media_type
             .as_deref()
@@ -508,8 +457,8 @@ impl Spec {
             .and_then(|c| c.get("schema"))
             .filter(|s| !s.is_null());
         if schema.is_none() {
-            let default = content_map.and_then(|c| c.iter().next());
-            media_type = default.map(|(k, _)| k.clone());
+            let default = content_map.and_then(|c| c.entries().next());
+            media_type = default.map(|(k, _)| k.to_string());
             schema = default.and_then(|(_, c)| c.get("schema")).filter(|s| !s.is_null());
         }
         if media_type.as_deref() != Some("application/json") {
@@ -517,7 +466,7 @@ impl Spec {
         }
         let media_type = media_type.unwrap_or_default();
         let data: Value = serde_json::from_str(content).unwrap_or(Value::Null);
-        let has_schema = schema.is_some_and(|s| !loosely_null(s));
+        let has_schema = schema.is_some_and(|s| !s.loosely_null());
         if data.is_null() && has_schema {
             let mut err = Map::new();
             err.insert("name".into(), json!("responseBody"));
@@ -527,9 +476,8 @@ impl Spec {
                 body: None,
             });
         }
-        let schema = schema.unwrap_or(&Value::Null);
         let key = format!("response:{path}:{method}:{status}:{media_type}");
-        let errors = self.validate_json(host, &key, schema, &data, options.strip_response, options.strict_empty_array)?;
+        let errors = self.validate_json(host, &key, &data, options.strip_response, options.strict_empty_array)?;
         if !options.strip_response {
             return Ok(ResponseBodyResult { errors, body: None });
         }
@@ -586,11 +534,10 @@ impl Spec {
             });
         };
         // Response::getHeaders(): a header named Content-Type is ignored
-        let specified: Vec<(&String, &Value)> = response
+        let specified: Vec<(&str, &Node)> = response
             .get("headers")
-            .and_then(Value::as_object)
             .into_iter()
-            .flatten()
+            .flat_map(Node::entries)
             .filter(|(name, _)| name.to_lowercase() != "content-type")
             .collect();
         let specified_lower: Vec<String> = specified.iter().map(|(name, _)| name.to_lowercase()).collect();
@@ -620,8 +567,8 @@ impl Spec {
             .iter()
             .zip(&specified_lower)
             .map(|((name, header), lower)| {
-                let required = header.get("required").and_then(Value::as_bool).unwrap_or(false);
-                let schema = header.get("schema").cloned().unwrap_or(Value::Null);
+                let required = header.get("required").and_then(Node::as_bool).unwrap_or(false);
+                let schema = header.get("schema");
                 let value = normalized.get(lower).and_then(|v| first_header_value(v));
                 Property::new(name, "header", required, schema, value)
             })
@@ -633,18 +580,17 @@ impl Spec {
     /// The example response for `exampleResponse`: status code, media type and example.
     pub fn example_response(&self, path: &str, method: &str, media_type: Option<&str>) -> Option<(Value, String, Value)> {
         let (status, response) = self.doc.response(path, method, None)?;
-        let content = response.get("content").and_then(Value::as_object)?;
-        let (media_type, media) = match media_type.and_then(|m| content.get_key_value(m)) {
+        let content = response.get("content").filter(|c| c.is_object())?;
+        let (media_type, media) = match media_type.and_then(|m| content.get(m).map(|media| (m, media))) {
             Some(found) => found,
-            None => content.iter().next()?,
+            None => content.entries().next()?,
         };
         let example = media
             .get("example")
             .filter(|e| !e.is_null())
-            .cloned()
-            .unwrap_or_else(|| Value::Array(Vec::new()));
+            .map_or_else(|| Value::Array(Vec::new()), Node::to_value);
         let status = status.parse::<i64>().map_or(json!(200), Value::from);
-        Some((status, media_type.clone(), example))
+        Some((status, media_type.to_string(), example))
     }
 }
 
@@ -663,9 +609,17 @@ fn discard_query_type_error(err: &ErrorMap) -> bool {
     }
 }
 
-fn style_value(p: &Parameter, raw: &str) -> Value {
+fn server_error(message: String) -> ErrorMap {
+    let mut err = Map::new();
+    err.insert("name".into(), json!("server"));
+    err.insert("code".into(), json!("error_server"));
+    err.insert("message".into(), json!(message));
+    err
+}
+
+fn style_value(p: &Parameter<'_>, raw: &str) -> Value {
     let split = |sep: char| Value::Array(raw.split(sep).map(|s| Value::String(s.to_string())).collect());
-    match p.style.as_str() {
+    match p.style {
         "form" if !p.explode => split(','),
         "spaceDelimited" => split(' '),
         "pipeDelimited" => split('|'),
@@ -695,7 +649,7 @@ fn set_query(query: &mut Value, name: &str, value: Value) {
     }
 }
 
-fn additional_parameters(parameters: &[Parameter], path: &Map<String, Value>, query: &Value) -> Vec<ErrorMap> {
+fn additional_parameters(parameters: &[Parameter<'_>], path: &Map<String, Value>, query: &Value) -> Vec<ErrorMap> {
     let defined = |location: &str, name: &str| parameters.iter().any(|p| p.location == location && p.name == name);
     let mut errors = Vec::new();
     let path_names: Vec<String> = path.keys().cloned().collect();

@@ -10,12 +10,14 @@
 //!
 //! Formats that PHP provides (custom formats and Respect validators) go through [`FormatHost`].
 
+pub mod compile;
 pub mod errors;
 pub mod formats;
 pub mod ops;
 pub mod php;
 pub mod schema;
 pub mod spec;
+pub mod tree;
 pub mod validator;
 
 pub use serde_json::{Map, Value};

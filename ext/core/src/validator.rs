@@ -16,6 +16,7 @@ use std::rc::Rc;
 use serde_json::{json, Map, Value};
 
 use crate::php::{json_equals, json_type};
+use crate::tree::Node;
 use crate::Abort;
 
 /// The most errors a keyword collects.
@@ -39,7 +40,7 @@ impl From<Abort> for Failure {
 /// What the validator needs from its surroundings: `$ref` targets, regexes and formats.
 pub trait Env {
     /// The schema a `$ref` points to, converted to JSON Schema.
-    fn resolve_ref(&self, pointer: &str) -> Option<Rc<Value>>;
+    fn resolve_ref(&self, pointer: &str) -> Option<&Node>;
     /// A compiled regex, cached.
     fn regex(&self, pattern: &str) -> Result<Rc<fancy_regex::Regex>, String>;
     /// Validates a format for values of type `ty`; `None` when no validator exists for it.
@@ -61,7 +62,7 @@ pub struct ValidationError {
 type Outcome = Result<Option<ValidationError>, Failure>;
 
 /// Validates `data` against `schema`.
-pub fn validate(env: &dyn Env, schema: &Value, data: &Value) -> Outcome {
+pub fn validate(env: &dyn Env, schema: &Node, data: &Value) -> Outcome {
     Run { env, path: Vec::new() }.schema(schema, data)
 }
 
@@ -77,7 +78,7 @@ fn args(pairs: Value) -> Map<String, Value> {
     }
 }
 
-fn number(v: &Value, keyword: &str) -> Result<f64, Failure> {
+fn number(v: &Node, keyword: &str) -> Result<f64, Failure> {
     v.as_f64()
         .filter(|f| f.is_finite())
         .ok_or_else(|| Failure::Schema(format!("{keyword} must contain a valid number")))
@@ -85,11 +86,10 @@ fn number(v: &Value, keyword: &str) -> Result<f64, Failure> {
 
 /// Orders two numbers, exactly when both are integers: as floats, integers above 2^53 lose
 /// precision. Anything else compares as a float.
-fn compare(a: &Value, b: &Value) -> Ordering {
-    fn integer(v: &Value) -> Option<i128> {
-        v.as_i64().map(i128::from).or_else(|| v.as_u64().map(i128::from))
-    }
-    match (integer(a), integer(b)) {
+fn compare(a: &Value, b: &Node) -> Ordering {
+    let integer_a = a.as_i64().map(i128::from).or_else(|| a.as_u64().map(i128::from));
+    let integer_b = b.as_i64().map(i128::from).or_else(|| b.as_u64().map(i128::from));
+    match (integer_a, integer_b) {
         (Some(a), Some(b)) => a.cmp(&b),
         _ => {
             let (a, b) = (a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0));
@@ -98,7 +98,7 @@ fn compare(a: &Value, b: &Value) -> Ordering {
     }
 }
 
-fn count(v: &Value, keyword: &str) -> Result<u64, Failure> {
+fn count(v: &Node, keyword: &str) -> Result<u64, Failure> {
     v.as_u64()
         .or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64))
         .ok_or_else(|| Failure::Schema(format!("{keyword} must be a non-negative integer")))
@@ -137,49 +137,49 @@ fn type_matches(data_type: &str, allowed: &[&str]) -> bool {
 /// for every keyword at every value.
 #[derive(Default)]
 struct Keywords<'a> {
-    ref_: Option<&'a Value>,
-    additional_properties: Option<&'a Value>,
-    all_of: Option<&'a Value>,
-    any_of: Option<&'a Value>,
-    const_: Option<&'a Value>,
-    contains: Option<&'a Value>,
-    min_contains: Option<&'a Value>,
-    max_contains: Option<&'a Value>,
-    dependent_required: Option<&'a Value>,
-    else_: Option<&'a Value>,
-    enum_: Option<&'a Value>,
-    exclusive_maximum: Option<&'a Value>,
-    exclusive_minimum: Option<&'a Value>,
-    format: Option<&'a Value>,
-    if_: Option<&'a Value>,
-    items: Option<&'a Value>,
-    max_items: Option<&'a Value>,
-    max_length: Option<&'a Value>,
-    max_properties: Option<&'a Value>,
-    maximum: Option<&'a Value>,
-    min_items: Option<&'a Value>,
-    min_length: Option<&'a Value>,
-    min_properties: Option<&'a Value>,
-    minimum: Option<&'a Value>,
-    multiple_of: Option<&'a Value>,
-    not_: Option<&'a Value>,
-    one_of: Option<&'a Value>,
-    pattern: Option<&'a Value>,
-    pattern_properties: Option<&'a Value>,
-    prefix_items: Option<&'a Value>,
-    properties: Option<&'a Value>,
-    property_names: Option<&'a Value>,
-    required: Option<&'a Value>,
-    then: Option<&'a Value>,
-    type_: Option<&'a Value>,
-    unique_items: Option<&'a Value>,
+    ref_: Option<&'a Node>,
+    additional_properties: Option<&'a Node>,
+    all_of: Option<&'a Node>,
+    any_of: Option<&'a Node>,
+    const_: Option<&'a Node>,
+    contains: Option<&'a Node>,
+    min_contains: Option<&'a Node>,
+    max_contains: Option<&'a Node>,
+    dependent_required: Option<&'a Node>,
+    else_: Option<&'a Node>,
+    enum_: Option<&'a Node>,
+    exclusive_maximum: Option<&'a Node>,
+    exclusive_minimum: Option<&'a Node>,
+    format: Option<&'a Node>,
+    if_: Option<&'a Node>,
+    items: Option<&'a Node>,
+    max_items: Option<&'a Node>,
+    max_length: Option<&'a Node>,
+    max_properties: Option<&'a Node>,
+    maximum: Option<&'a Node>,
+    min_items: Option<&'a Node>,
+    min_length: Option<&'a Node>,
+    min_properties: Option<&'a Node>,
+    minimum: Option<&'a Node>,
+    multiple_of: Option<&'a Node>,
+    not_: Option<&'a Node>,
+    one_of: Option<&'a Node>,
+    pattern: Option<&'a Node>,
+    pattern_properties: Option<&'a Node>,
+    prefix_items: Option<&'a Node>,
+    properties: Option<&'a Node>,
+    property_names: Option<&'a Node>,
+    required: Option<&'a Node>,
+    then: Option<&'a Node>,
+    type_: Option<&'a Node>,
+    unique_items: Option<&'a Node>,
 }
 
 impl<'a> Keywords<'a> {
-    fn new(schema: &'a Map<String, Value>) -> Self {
+    fn new(schema: &'a Node) -> Self {
         let mut k = Self::default();
-        for (key, value) in schema {
-            let slot = match key.as_str() {
+        for (key, value) in schema.entries() {
+            let slot = match key {
                 "$ref" => &mut k.ref_,
                 "additionalProperties" => &mut k.additional_properties,
                 "allOf" => &mut k.all_of,
@@ -235,7 +235,7 @@ impl Run<'_> {
         }
     }
 
-    fn at(&mut self, segment: Value, schema: &Value, data: &Value) -> Outcome {
+    fn at(&mut self, segment: Value, schema: &Node, data: &Value) -> Outcome {
         self.path.push(segment);
         let result = self.schema(schema, data);
         self.path.pop();
@@ -243,20 +243,21 @@ impl Run<'_> {
     }
 
     /// Validates without recording anything: whether the data matches.
-    fn matches(&mut self, schema: &Value, data: &Value) -> Result<bool, Failure> {
+    fn matches(&mut self, schema: &Node, data: &Value) -> Result<bool, Failure> {
         Ok(self.schema(schema, data)?.is_none())
     }
 
-    fn schema(&mut self, schema: &Value, data: &Value) -> Outcome {
-        match schema {
-            Value::Bool(true) => Ok(None),
-            Value::Bool(false) => Ok(Some(self.error("", data, Map::new(), Vec::new()))),
-            Value::Object(map) => self.object_schema(map, data),
-            _ => Ok(None),
+    fn schema(&mut self, schema: &Node, data: &Value) -> Outcome {
+        if schema.is_false() {
+            return Ok(Some(self.error("", data, Map::new(), Vec::new())));
         }
+        if schema.is_object() {
+            return self.object_schema(schema, data);
+        }
+        Ok(None)
     }
 
-    fn object_schema(&mut self, schema: &Map<String, Value>, data: &Value) -> Outcome {
+    fn object_schema(&mut self, schema: &Node, data: &Value) -> Outcome {
         let s = &Keywords::new(schema);
         let data_type = json_type(data);
 
@@ -276,9 +277,10 @@ impl Run<'_> {
         if let Some(e) = self.conditionals(s, data)? {
             return Ok(Some(e));
         }
-        if let Some(Value::String(pointer)) = s.ref_ {
-            if let Some(target) = self.env.resolve_ref(pointer) {
-                return self.schema(&target, data);
+        if let Some(pointer) = s.ref_.and_then(Node::as_str) {
+            let env = self.env;
+            if let Some(target) = env.resolve_ref(pointer) {
+                return self.schema(target, data);
             }
         }
         Ok(None)
@@ -287,27 +289,28 @@ impl Run<'_> {
     fn generic(&mut self, s: &Keywords, data: &Value, data_type: &str) -> Outcome {
         if let Some(ty) = s.type_ {
             let invalid = || Failure::Schema("type can only be a string or an array of string".into());
-            let types: &[Value] = match ty {
-                Value::String(_) => std::slice::from_ref(ty),
-                Value::Array(list) => list,
-                _ => return Err(invalid()),
-            };
-            if !types.iter().all(Value::is_string) {
+            let single = ty.is_string().then_some(ty);
+            let list = ty.is_array().then_some(ty);
+            if single.is_none() && list.is_none() {
+                return Err(invalid());
+            }
+            let types = || single.into_iter().chain(list.into_iter().flat_map(Node::items));
+            if !types().all(Node::is_string) {
                 return Err(invalid());
             }
             let mut matched = false;
-            for t in types.iter().filter_map(Value::as_str) {
+            for t in types().filter_map(Node::as_str) {
                 if !JSON_TYPES.contains(&t) {
                     return Err(Failure::Schema(format!("type contains invalid json type: {t}")));
                 }
                 matched = matched || type_matches(data_type, &[t]);
             }
-            if types.is_empty() {
+            if types().next().is_none() {
                 return Err(Failure::Schema("type cannot be an empty array".into()));
             }
             if !matched {
                 let mut allowed: Vec<&str> = Vec::new();
-                for t in types.iter().filter_map(Value::as_str) {
+                for t in types().filter_map(Node::as_str) {
                     if !allowed.contains(&t) {
                         allowed.push(t);
                     }
@@ -322,16 +325,20 @@ impl Run<'_> {
             }
         }
         if let Some(constant) = s.const_ {
-            if !json_equals(constant, data) {
-                return Ok(Some(self.error("const", data, args(json!({"const": constant})), Vec::new())));
+            if !constant.equals(data) {
+                return Ok(Some(self.error(
+                    "const",
+                    data,
+                    args(json!({"const": constant.to_value()})),
+                    Vec::new(),
+                )));
             }
         }
         if let Some(values) = s.enum_ {
-            let list = values
-                .as_array()
-                .filter(|l| !l.is_empty())
-                .ok_or_else(|| Failure::Schema("enum must be a non-empty array".into()))?;
-            if !list.iter().any(|v| json_equals(v, data)) {
+            if !values.is_array() || values.is_empty() {
+                return Err(Failure::Schema("enum must be a non-empty array".into()));
+            }
+            if !values.items().any(|v| v.equals(data)) {
                 return Ok(Some(self.error("enum", data, Map::new(), Vec::new())));
             }
         }
@@ -388,34 +395,54 @@ impl Run<'_> {
         let x = data.as_f64().unwrap_or(0.0);
         if let Some(min) = s.minimum {
             number(min, "minimum")?;
-            if s.exclusive_minimum == Some(&Value::Bool(true)) {
+            if s.exclusive_minimum.is_some_and(Node::is_true) {
                 if compare(data, min) != Ordering::Greater {
-                    return Ok(Some(self.error("exclusiveMinimum", data, args(json!({"min": min})), Vec::new())));
+                    return Ok(Some(self.error(
+                        "exclusiveMinimum",
+                        data,
+                        args(json!({"min": min.to_value()})),
+                        Vec::new(),
+                    )));
                 }
             } else if compare(data, min) == Ordering::Less {
-                return Ok(Some(self.error("minimum", data, args(json!({"min": min})), Vec::new())));
+                return Ok(Some(self.error("minimum", data, args(json!({"min": min.to_value()})), Vec::new())));
             }
         }
         if let Some(max) = s.maximum {
             number(max, "maximum")?;
-            if s.exclusive_maximum == Some(&Value::Bool(true)) {
+            if s.exclusive_maximum.is_some_and(Node::is_true) {
                 if compare(data, max) != Ordering::Less {
-                    return Ok(Some(self.error("exclusiveMaximum", data, args(json!({"max": max})), Vec::new())));
+                    return Ok(Some(self.error(
+                        "exclusiveMaximum",
+                        data,
+                        args(json!({"max": max.to_value()})),
+                        Vec::new(),
+                    )));
                 }
             } else if compare(data, max) == Ordering::Greater {
-                return Ok(Some(self.error("maximum", data, args(json!({"max": max})), Vec::new())));
+                return Ok(Some(self.error("maximum", data, args(json!({"max": max.to_value()})), Vec::new())));
             }
         }
         if let Some(min) = s.exclusive_minimum.filter(|v| !v.is_boolean()) {
             number(min, "exclusiveMinimum")?;
             if compare(data, min) != Ordering::Greater {
-                return Ok(Some(self.error("exclusiveMinimum", data, args(json!({"min": min})), Vec::new())));
+                return Ok(Some(self.error(
+                    "exclusiveMinimum",
+                    data,
+                    args(json!({"min": min.to_value()})),
+                    Vec::new(),
+                )));
             }
         }
         if let Some(max) = s.exclusive_maximum.filter(|v| !v.is_boolean()) {
             number(max, "exclusiveMaximum")?;
             if compare(data, max) != Ordering::Less {
-                return Ok(Some(self.error("exclusiveMaximum", data, args(json!({"max": max})), Vec::new())));
+                return Ok(Some(self.error(
+                    "exclusiveMaximum",
+                    data,
+                    args(json!({"max": max.to_value()})),
+                    Vec::new(),
+                )));
             }
         }
         if let Some(divisor) = s.multiple_of {
@@ -424,7 +451,12 @@ impl Run<'_> {
                 return Err(Failure::Schema("multipleOf must be greater than 0".into()));
             }
             if !is_multiple_of(x, d) {
-                return Ok(Some(self.error("multipleOf", data, args(json!({"divisor": divisor})), Vec::new())));
+                return Ok(Some(self.error(
+                    "multipleOf",
+                    data,
+                    args(json!({"divisor": divisor.to_value()})),
+                    Vec::new(),
+                )));
             }
         }
         Ok(None)
@@ -455,7 +487,7 @@ impl Run<'_> {
                 )));
             }
         }
-        if s.unique_items == Some(&Value::Bool(true)) {
+        if s.unique_items.is_some_and(Node::is_true) {
             for i in 0..items.len() {
                 for j in i + 1..items.len() {
                     if json_equals(&items[i], &items[j]) {
@@ -523,16 +555,16 @@ impl Run<'_> {
         }
         // `items` as a list is the pre-2020 form of `prefixItems`
         let (prefix_keyword, prefix) = match (s.prefix_items, s.items) {
-            (Some(Value::Array(p)), _) => ("prefixItems", Some(p)),
-            (None, Some(Value::Array(p))) => ("items", Some(p)),
+            (Some(p), _) if p.is_array() => ("prefixItems", Some(p)),
+            (None, Some(p)) if p.is_array() => ("items", Some(p)),
             _ => ("prefixItems", None),
         };
         let mut start = 0;
         if let Some(prefix) = prefix {
             start = prefix.len();
             let mut errors = Vec::new();
-            for (i, (schema, item)) in prefix.iter().zip(items).enumerate() {
-                if schema == &Value::Bool(false) {
+            for (i, (schema, item)) in prefix.items().zip(items).enumerate() {
+                if schema.is_false() {
                     return Ok(Some(self.error(prefix_keyword, data, args(json!({"index": i})), Vec::new())));
                 }
                 if let Some(e) = self.at(json!(i), schema, item)? {
@@ -546,9 +578,9 @@ impl Run<'_> {
                 return Ok(Some(self.error(prefix_keyword, data, Map::new(), errors)));
             }
         }
-        if let Some(schema @ (Value::Object(_) | Value::Bool(_))) = s.items {
+        if let Some(schema) = s.items.filter(|v| v.is_object() || v.is_boolean()) {
             if start < items.len() {
-                if schema == &Value::Bool(false) {
+                if schema.is_false() {
                     return Ok(Some(self.error("items", data, Map::new(), Vec::new())));
                 }
                 let mut errors = Vec::new();
@@ -571,7 +603,7 @@ impl Run<'_> {
     fn object(&mut self, s: &Keywords, data: &Value) -> Outcome {
         let empty = Map::new();
         let obj = data.as_object().unwrap_or(&empty);
-        let props = s.properties.and_then(Value::as_object);
+        let props = s.properties.filter(|p| p.is_object());
 
         if let Some(min) = s.min_properties {
             let min = count(min, "minProperties")?;
@@ -596,19 +628,19 @@ impl Run<'_> {
             }
         }
         if let Some(required) = s.required {
-            let list = required
-                .as_array()
-                .ok_or_else(|| Failure::Schema("required must be an array of strings".into()))?;
+            if !required.is_array() {
+                return Err(Failure::Schema("required must be an array of strings".into()));
+            }
             let mut missing: Vec<&str> = Vec::new();
-            for name in list {
+            for name in required.items() {
                 let name = name
                     .as_str()
                     .ok_or_else(|| Failure::Schema("required must be an array of strings".into()))?;
                 // A property with a default is filled in rather than required
                 let has_default = props
                     .and_then(|p| p.get(name))
-                    .and_then(Value::as_object)
-                    .is_some_and(|p| p.contains_key("default"));
+                    .filter(|p| p.is_object())
+                    .is_some_and(|p| p.get("default").is_some());
                 if !has_default && !obj.contains_key(name) && !missing.contains(&name) {
                     missing.push(name);
                     if missing.len() >= MAX_ERRORS {
@@ -620,18 +652,12 @@ impl Run<'_> {
                 return Ok(Some(self.error("required", data, args(json!({"missing": missing})), Vec::new())));
             }
         }
-        if let Some(Value::Object(dependent)) = s.dependent_required {
-            for (name, needs) in dependent {
+        if let Some(dependent) = s.dependent_required.filter(|d| d.is_object()) {
+            for (name, needs) in dependent.entries() {
                 if !obj.contains_key(name) {
                     continue;
                 }
-                let missing: Vec<&str> = needs
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .filter(|n| !obj.contains_key(*n))
-                    .collect();
+                let missing: Vec<&str> = needs.items().filter_map(Node::as_str).filter(|n| !obj.contains_key(*n)).collect();
                 if !missing.is_empty() {
                     return Ok(Some(self.error(
                         "dependentRequired",
@@ -654,15 +680,15 @@ impl Run<'_> {
         if let Some(props) = props {
             let mut errors = Vec::new();
             let mut failed = Vec::new();
-            for (name, schema) in props {
+            for (name, schema) in props.entries() {
                 let Some(value) = obj.get(name) else { continue };
                 checked.push(name);
-                if schema == &Value::Bool(false) {
+                if schema.is_false() {
                     return Ok(Some(self.error("properties", data, args(json!({"property": name})), Vec::new())));
                 }
                 if let Some(e) = self.at(json!(name), schema, value)? {
                     errors.push(e);
-                    failed.push(name.clone());
+                    failed.push(name.to_string());
                     if errors.len() >= MAX_ERRORS {
                         break;
                     }
@@ -672,8 +698,8 @@ impl Run<'_> {
                 return Ok(Some(self.error("properties", data, args(json!({"properties": failed})), errors)));
             }
         }
-        if let Some(Value::Object(patterns)) = s.pattern_properties {
-            for (pattern, schema) in patterns {
+        if let Some(patterns) = s.pattern_properties.filter(|p| p.is_object()) {
+            for (pattern, schema) in patterns.entries() {
                 let regex = self.env.regex(pattern).map_err(Failure::Schema)?;
                 let matched: Vec<&String> = obj.keys().filter(|k| regex.is_match(k).unwrap_or(false)).collect();
                 for key in &matched {
@@ -681,7 +707,7 @@ impl Run<'_> {
                         checked.push(key);
                     }
                 }
-                if schema == &Value::Bool(false) {
+                if schema.is_false() {
                     if !matched.is_empty() {
                         return Ok(Some(self.error(
                             "patternProperties",
@@ -712,10 +738,10 @@ impl Run<'_> {
             }
         }
         if let Some(additional) = s.additional_properties {
-            if additional != &Value::Bool(true) {
+            if !additional.is_true() {
                 let unchecked: Vec<&String> = obj.keys().filter(|k| !checked.contains(&k.as_str())).collect();
                 if !unchecked.is_empty() {
-                    if additional == &Value::Bool(false) {
+                    if additional.is_false() {
                         return Ok(Some(self.error(
                             "additionalProperties",
                             data,
@@ -752,7 +778,7 @@ impl Run<'_> {
                 ("else", s.else_)
             };
             if let Some(schema) = branch_schema {
-                if schema == &Value::Bool(false) {
+                if schema.is_false() {
                     return Ok(Some(self.error(branch, data, args(json!({"branch": branch})), Vec::new())));
                 }
                 if let Some(e) = self.schema(schema, data)? {
@@ -760,10 +786,10 @@ impl Run<'_> {
                 }
             }
         }
-        if let Some(Value::Array(schemas)) = s.any_of {
+        if let Some(schemas) = s.any_of.filter(|v| v.is_array()) {
             let mut errors = Vec::new();
             let mut ok = false;
-            for schema in schemas {
+            for schema in schemas.items() {
                 match self.schema(schema, data)? {
                     Some(e) => errors.push(e),
                     None => {
@@ -776,17 +802,17 @@ impl Run<'_> {
                 return Ok(Some(self.error("anyOf", data, Map::new(), errors)));
             }
         }
-        if let Some(Value::Array(schemas)) = s.all_of {
-            for (index, schema) in schemas.iter().enumerate() {
+        if let Some(schemas) = s.all_of.filter(|v| v.is_array()) {
+            for (index, schema) in schemas.items().enumerate() {
                 if let Some(e) = self.schema(schema, data)? {
                     return Ok(Some(self.error("allOf", data, args(json!({"index": index})), vec![e])));
                 }
             }
         }
-        if let Some(Value::Array(schemas)) = s.one_of {
+        if let Some(schemas) = s.one_of.filter(|v| v.is_array()) {
             let mut errors = Vec::new();
             let mut matched: Option<usize> = None;
-            for (index, schema) in schemas.iter().enumerate() {
+            for (index, schema) in schemas.items().enumerate() {
                 match self.schema(schema, data)? {
                     Some(e) => errors.push(e),
                     None => {
@@ -827,7 +853,7 @@ mod tests {
     }
 
     impl Env for TestEnv {
-        fn resolve_ref(&self, _pointer: &str) -> Option<Rc<Value>> {
+        fn resolve_ref(&self, _pointer: &str) -> Option<&Node> {
             None
         }
         fn regex(&self, pattern: &str) -> Result<Rc<fancy_regex::Regex>, String> {
@@ -849,7 +875,8 @@ mod tests {
     }
 
     fn check(schema: Value, data: Value) -> Option<ValidationError> {
-        validate(&TestEnv::default(), &schema, &data).unwrap()
+        let bytes = crate::tree::archive_value(&schema);
+        validate(&TestEnv::default(), crate::tree::node(&bytes), &data).unwrap()
     }
 
     #[test]
@@ -908,7 +935,8 @@ mod tests {
         assert_eq!(check(json!({"pattern": "^[0-9]{3}$"}), json!("1234")).unwrap().keyword, "pattern");
         assert_eq!(check(json!({"minLength": 2}), json!("é")).unwrap().args["length"], json!(1));
         assert_eq!(check(json!({"format": "date"}), json!("2014-02-31")).unwrap().keyword, "format");
-        assert!(validate(&TestEnv::default(), &json!({"pattern": "("}), &json!("a")).is_err());
+        let bytes = crate::tree::archive_value(&json!({"pattern": "("}));
+        assert!(validate(&TestEnv::default(), crate::tree::node(&bytes), &json!("a")).is_err());
     }
 
     #[test]

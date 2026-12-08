@@ -1,71 +1,29 @@
 //! The middleware's schema helpers: OpenAPI schema to JSON Schema conversion, format discovery and
 //! the response stripping helpers (formerly `Helpers\Schema` and `Helpers\Json`).
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use serde_json::{Map, Value};
+
+use crate::tree::{self, Entry, Json};
 
 /// Merges like `Ckr\Util\ArrayMerger::doMerge($default, $precedence)`: objects merge by key with
 /// the precedence side winning on scalars, lists are concatenated (default first).
-pub fn array_merge(default: Value, precedence: Value) -> Value {
-    match (default, precedence) {
-        (Value::Object(mut d), Value::Object(p)) => {
-            for (key, pv) in p {
-                match d.get_mut(&key) {
-                    Some(dv) => {
-                        let taken = dv.take();
-                        *dv = array_merge(taken, pv);
-                    }
-                    None => {
-                        d.insert(key, pv);
-                    }
+pub fn array_merge(default: &Rc<Json>, precedence: &Rc<Json>) -> Rc<Json> {
+    match (&**default, &**precedence) {
+        (Json::Object(d), Json::Object(p)) => {
+            let mut out = d.clone();
+            for entry in p {
+                match out.iter_mut().find(|e| e.key == entry.key) {
+                    Some(existing) => existing.value = array_merge(&existing.value, &entry.value),
+                    None => out.push(entry.clone()),
                 }
             }
-            Value::Object(d)
+            Rc::new(Json::Object(out))
         }
-        (Value::Array(mut d), Value::Array(p)) => {
-            d.extend(p);
-            Value::Array(d)
-        }
-        (_, p) => p,
-    }
-}
-
-/// `Helpers\Schema::openApiToJsonSchema()`: flatten `allOf` into the schema and turn
-/// `nullable: true` into a `null` type, recursively.
-pub fn openapi_to_json_schema(schema: &Value) -> Value {
-    match schema {
-        Value::Object(map) => {
-            let mut map = map.clone();
-            if let Some(Value::Array(all_of)) = map.get("allOf").cloned() {
-                map.shift_remove("allOf");
-                let mut items = all_of.into_iter();
-                let mut merged = items.next().unwrap_or(Value::Null);
-                for next in items {
-                    merged = array_merge(next, merged);
-                }
-                if let Value::Object(_) = merged {
-                    map = match array_merge(Value::Object(map), merged) {
-                        Value::Object(m) => m,
-                        _ => unreachable!(),
-                    };
-                }
-            }
-            if map.get("nullable").and_then(Value::as_bool) == Some(true) {
-                map.shift_remove("nullable");
-                if let Some(ty) = map.get_mut("type") {
-                    *ty = Value::Array(vec![ty.take(), Value::String("null".into())]);
-                } else if let Some(Value::Array(one_of)) = map.get_mut("oneOf") {
-                    one_of.push(serde_json::json!({"type": "null"}));
-                }
-            }
-            for value in map.values_mut() {
-                if value.is_object() || value.is_array() {
-                    *value = openapi_to_json_schema(value);
-                }
-            }
-            Value::Object(map)
-        }
-        Value::Array(list) => Value::Array(list.iter().map(openapi_to_json_schema).collect()),
-        other => other.clone(),
+        (Json::Array(d), Json::Array(p)) => Rc::new(Json::Array(d.iter().chain(p).cloned().collect())),
+        _ => precedence.clone(),
     }
 }
 
@@ -90,50 +48,156 @@ const NATIVE_STRING_FORMATS: [&str; 17] = [
     "iri-reference",
 ];
 
-/// `Helpers\Schema::getFormats()`: the distinct `(type, format)` pairs a schema uses, except the
-/// native string formats. Nodes with a format but no single type are skipped.
-pub fn formats(schema: &Value) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    collect_formats(schema, &mut out);
-    out
+/// A cached result, with the node it was computed from.
+type Memo<T> = (Rc<Json>, T);
+
+/// The `(type, format)` pairs a schema uses.
+pub type Formats = Rc<Vec<(String, String)>>;
+
+/// The schema conversions, remembered per node: a subtree that many schemas share (the target of
+/// a `$ref`) is converted once, and its result is shared in turn.
+#[derive(Default)]
+pub struct Converter {
+    /// Inputs are kept alongside their results, so a node's address is not reused while cached.
+    json_schema: HashMap<*const Json, Memo<Rc<Json>>>,
+    additional: HashMap<(*const Json, bool), Memo<Rc<Json>>>,
+    formats: HashMap<*const Json, Memo<Formats>>,
 }
 
-fn collect_formats(node: &Value, out: &mut Vec<(String, String)>) {
-    match node {
-        Value::Object(map) => {
-            let ty = map.get("type").and_then(Value::as_str);
-            if let Some(format) = map.get("format").and_then(Value::as_str) {
-                let native = ty == Some("string") && NATIVE_STRING_FORMATS.contains(&format);
-                if let (Some(ty), false) = (ty, native) {
-                    if !out.iter().any(|(t, f)| t == ty && f == format) {
-                        out.push((ty.to_string(), format.to_string()));
+impl Converter {
+    /// `Helpers\Schema::openApiToJsonSchema()`: flatten `allOf` into the schema and turn
+    /// `nullable: true` into a `null` type, recursively.
+    pub fn openapi_to_json_schema(&mut self, schema: &Rc<Json>) -> Rc<Json> {
+        if let Some((_, out)) = self.json_schema.get(&Rc::as_ptr(schema)) {
+            return out.clone();
+        }
+        let out = match &**schema {
+            Json::Object(entries) => {
+                let mut map = entries.clone();
+                if let Some(all_of) = tree::remove_array(&mut map, "allOf") {
+                    let mut items = all_of.iter();
+                    let mut merged = items.next().cloned().unwrap_or_else(|| Rc::new(Json::Null));
+                    for next in items {
+                        merged = array_merge(next, &merged);
+                    }
+                    if let Json::Object(_) = &*merged {
+                        if let Json::Object(m) = &*array_merge(&Rc::new(Json::Object(map.clone())), &merged) {
+                            map = m.clone();
+                        }
                     }
                 }
+                if map.iter().any(|e| e.key == "nullable" && e.value.as_bool() == Some(true)) {
+                    tree::remove(&mut map, "nullable");
+                    if let Some(entry) = map.iter_mut().find(|e| e.key == "type") {
+                        entry.value = Rc::new(Json::Array(vec![entry.value.clone(), Json::string("null")]));
+                    } else if let Some(entry) = map.iter_mut().find(|e| e.key == "oneOf" && matches!(*e.value, Json::Array(_))) {
+                        if let Json::Array(list) = &*entry.value {
+                            let mut list = list.clone();
+                            list.push(Rc::new(Json::Object(vec![Entry {
+                                key: "type".into(),
+                                value: Json::string("null"),
+                            }])));
+                            entry.value = Rc::new(Json::Array(list));
+                        }
+                    }
+                }
+                for entry in &mut map {
+                    if matches!(*entry.value, Json::Object(_) | Json::Array(_)) {
+                        entry.value = self.openapi_to_json_schema(&entry.value);
+                    }
+                }
+                Rc::new(Json::Object(map))
             }
-            map.values().for_each(|v| collect_formats(v, out));
+            Json::Array(list) => Rc::new(Json::Array(list.iter().map(|v| self.openapi_to_json_schema(v)).collect())),
+            _ => schema.clone(),
+        };
+        self.json_schema.insert(Rc::as_ptr(schema), (schema.clone(), out.clone()));
+        out
+    }
+
+    /// `Helpers\Json::additionalProperties()`: set `additionalProperties` on every node with
+    /// `properties`.
+    pub fn set_additional_properties(&mut self, node: &Rc<Json>, allow: bool) -> Rc<Json> {
+        let key = (Rc::as_ptr(node), allow);
+        if let Some((_, out)) = self.additional.get(&key) {
+            return out.clone();
         }
-        Value::Array(list) => list.iter().for_each(|v| collect_formats(v, out)),
-        _ => {}
+        let out = match &**node {
+            Json::Object(entries) => {
+                let mut out: Vec<Entry> = Vec::with_capacity(entries.len() + 1);
+                for entry in entries {
+                    let value = self.set_additional_properties(&entry.value, allow);
+                    tree::insert(&mut out, &entry.key, value);
+                }
+                if entries.iter().any(|e| e.key == "properties") {
+                    tree::insert(&mut out, "additionalProperties", Rc::new(Json::Bool(allow)));
+                }
+                Rc::new(Json::Object(out))
+            }
+            Json::Array(list) => Rc::new(Json::Array(list.iter().map(|v| self.set_additional_properties(v, allow)).collect())),
+            _ => node.clone(),
+        };
+        self.additional.insert(key, (node.clone(), out.clone()));
+        out
+    }
+
+    /// `Helpers\Schema::getFormats()`: the distinct `(type, format)` pairs a schema uses, except
+    /// the native string formats. Nodes with a format but no single type are skipped.
+    pub fn formats(&mut self, node: &Rc<Json>) -> Rc<Vec<(String, String)>> {
+        if let Some((_, out)) = self.formats.get(&Rc::as_ptr(node)) {
+            return out.clone();
+        }
+        let mut out: Vec<(String, String)> = Vec::new();
+        let add = |out: &mut Vec<(String, String)>, pairs: &[(String, String)]| {
+            for pair in pairs {
+                if !out.contains(pair) {
+                    out.push(pair.clone());
+                }
+            }
+        };
+        match &**node {
+            Json::Object(entries) => {
+                let ty = node.get("type").and_then(|t| t.as_str());
+                if let Some(format) = node.get("format").and_then(|f| f.as_str()) {
+                    let native = ty == Some("string") && NATIVE_STRING_FORMATS.contains(&format);
+                    if let (Some(ty), false) = (ty, native) {
+                        add(&mut out, &[(ty.to_string(), format.to_string())]);
+                    }
+                }
+                for entry in entries {
+                    let pairs = self.formats(&entry.value);
+                    add(&mut out, &pairs);
+                }
+            }
+            Json::Array(list) => {
+                for item in list {
+                    let pairs = self.formats(item);
+                    add(&mut out, &pairs);
+                }
+            }
+            _ => {}
+        }
+        let out = Rc::new(out);
+        self.formats.insert(Rc::as_ptr(node), (node.clone(), out.clone()));
+        out
     }
 }
 
-/// `Helpers\Json::additionalProperties()`: set `additionalProperties` on every node with
-/// `properties`.
+/// [`Converter::openapi_to_json_schema`] for a JSON value.
+pub fn openapi_to_json_schema(schema: &Value) -> Value {
+    Converter::default().openapi_to_json_schema(&Json::from_value(schema)).to_value()
+}
+
+/// [`Converter::formats`] for a JSON value.
+pub fn formats(schema: &Value) -> Vec<(String, String)> {
+    Converter::default().formats(&Json::from_value(schema)).to_vec()
+}
+
+/// [`Converter::set_additional_properties`] for a JSON value.
 pub fn set_additional_properties(node: &Value, allow: bool) -> Value {
-    match node {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len() + 1);
-            for (k, v) in map {
-                out.insert(k.clone(), set_additional_properties(v, allow));
-            }
-            if map.contains_key("properties") {
-                out.insert("additionalProperties".into(), Value::Bool(allow));
-            }
-            Value::Object(out)
-        }
-        Value::Array(list) => Value::Array(list.iter().map(|v| set_additional_properties(v, allow)).collect()),
-        other => other.clone(),
-    }
+    Converter::default()
+        .set_additional_properties(&Json::from_value(node), allow)
+        .to_value()
 }
 
 /// `Helpers\Json::remove()`. Its first path segment is a wildcard: the rest of the path is removed

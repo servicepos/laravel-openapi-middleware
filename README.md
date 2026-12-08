@@ -16,7 +16,9 @@ All testing has been done using Laravel Framework. The tests are done with a ope
 
 Loading the document, matching paths and validating data happen in a PHP extension written in Rust with [ext-php-rs](https://github.com/extphprs/ext-php-rs) (in [`ext/`](ext)). The middleware class connects it to Laravel's requests and responses.
 
-A spec file is parsed once per PHP process (each PHP-FPM worker, or an Octane server) and kept in memory; a change to the file is picked up by its modification time. `$ref`s are resolved as requests reach the paths that use them.
+A spec file is compiled once: `$ref`s resolved, schemas converted to JSON Schema and paths indexed. The result is written to a cache file and memory-mapped read-only, so every PHP process on the server (each PHP-FPM worker, or an Octane server) reads the same copy from the OS page cache instead of holding its own. The first process to load a changed spec (by modification time and size) compiles it again: about 30 ms for a 1.2 MB spec. Every other load maps the file, in about 2 ms, once per process.
+
+The cache file is kept in `openapi-validation-{user id}` in the temp directory (`TMPDIR`, else `/tmp`), created readable only by that user. Set the environment variable `OPENAPI_VALIDATION_CACHE_DIR` to another directory, or to `off` to compile in memory in each process instead. PHP-FPM clears the environment of its workers by default: pass it with `env[OPENAPI_VALIDATION_CACHE_DIR] = ...` in the pool configuration. A spec passed as an array is never cached to a file.
 
 
 ## Installation

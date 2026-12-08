@@ -1,44 +1,53 @@
 //! The OpenAPI document: loading, `$ref` resolution and lookups, as `hkarlstrom/openapi-reader`
 //! did them.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::fs;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use indexmap::IndexMap;
 use percent_encoding::percent_decode_str;
-use serde_json::{Map, Value};
+use rkyv::rancor::Error;
+use rkyv::util::AlignedVec;
+use serde_json::Value;
+
+use crate::compile::{self, ArchivedCompiled};
+use crate::tree::Node;
 
 /// The HTTP methods a path item can hold.
 pub const METHODS: [&str; 8] = ["get", "put", "post", "delete", "options", "head", "patch", "trace"];
 
 /// A loaded OpenAPI document. Every resolvable `$ref` reads as what it points to.
 ///
-/// References are resolved lazily, one second-level entry (such as one path item or
-/// `components/schemas`) at a time, so a request only pays for the part of the document it uses.
-/// A `$ref` that points back into itself (a recursive schema) is kept, and the validator resolves
-/// it when it reaches it.
-#[derive(Debug, Clone)]
+/// The document is compiled once ([`compile`]) and read in place. Loaded from a file, the
+/// compiled form is cached as a file of its own that every process maps into memory: the PHP
+/// workers of a server share one copy, which the first of them writes. A `$ref` that points back
+/// into itself (a recursive schema) is kept, and the validator resolves it when it reaches it.
 pub struct Document {
-    raw: Value,
-    sections: IndexMap<String, Section>,
-    /// Resolved `$ref` targets, by pointer, shared by all entries.
-    targets: RefCell<HashMap<String, Value>>,
+    bytes: Bytes,
 }
 
-#[derive(Debug, Clone)]
-enum Section {
-    /// A top-level object: each entry resolves on its own, the whole only when asked for.
-    Map {
-        entries: IndexMap<String, OnceCell<Value>>,
-        whole: OnceCell<Value>,
-    },
-    Leaf(OnceCell<Value>),
+enum Bytes {
+    Mapped(memmap2::Mmap),
+    Owned(AlignedVec),
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kind = match self.bytes {
+            Bytes::Mapped(_) => "mapped",
+            Bytes::Owned(_) => "owned",
+        };
+        write!(f, "Document({kind}, {} bytes)", self.as_bytes().len())
+    }
 }
 
 impl Document {
-    /// Reads a `.json`, `.yaml` or `.yml` file.
+    /// Reads a `.json`, `.yaml` or `.yml` file, through the cache of compiled documents.
     pub fn from_file(path: &str) -> Result<Self, String> {
         let lower = path.to_ascii_lowercase();
         let is_json = lower.ends_with(".json");
@@ -50,83 +59,112 @@ impl Document {
             let kind = if is_json { "JSON" } else { "YAML" };
             return Err(format!("{kind} file ({path}) does not exist"));
         }
-        let content = std::fs::read_to_string(path).map_err(|e| format!("Could not read {path}: {e}"))?;
-        if is_json {
-            serde_json::from_str(&content)
-                .map(Self::from_value)
-                .map_err(|e| format!("JSON file ({path}) parsing failed: {e}"))
-        } else {
-            Self::from_yaml_str(&content).map_err(|e| format!("YAML file ({path}) parsing failed: {e}"))
+        let cache = cache_file(path);
+        if let Some(document) = cache.as_deref().and_then(|file| Self::map(file).ok()) {
+            return Ok(document);
         }
+
+        let content = fs::read_to_string(path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        let raw = if is_json {
+            serde_json::from_str(&content).map_err(|e| format!("JSON file ({path}) parsing failed: {e}"))?
+        } else {
+            yaml_value(&content).map_err(|e| format!("YAML file ({path}) parsing failed: {e}"))?
+        };
+        let bytes = compile::compile(&raw);
+        if let Some(file) = cache.as_deref() {
+            if write_atomically(file, &bytes).is_ok() {
+                remove_stale(file);
+                if let Ok(document) = Self::map(file) {
+                    return Ok(document);
+                }
+            }
+        }
+        Ok(Self {
+            bytes: Bytes::Owned(bytes),
+        })
     }
 
     pub fn from_yaml_str(content: &str) -> Result<Self, String> {
-        let yaml: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| e.to_string())?;
-        Ok(Self::from_value(yaml_to_json(yaml)))
+        Ok(Self::from_value(yaml_value(content)?))
     }
 
+    /// Compiles a document held in memory, without the cache.
     pub fn from_value(raw: Value) -> Self {
-        let sections = match &raw {
-            Value::Object(root) => root
-                .iter()
-                .map(|(key, value)| {
-                    let section = match value {
-                        Value::Object(map) => Section::Map {
-                            entries: map.keys().map(|k| (k.clone(), OnceCell::new())).collect(),
-                            whole: OnceCell::new(),
-                        },
-                        _ => Section::Leaf(OnceCell::new()),
-                    };
-                    (key.clone(), section)
-                })
-                .collect(),
-            _ => IndexMap::new(),
-        };
         Self {
-            raw,
-            sections,
-            targets: RefCell::default(),
+            bytes: Bytes::Owned(compile::compile(&raw)),
         }
     }
 
-    fn resolve(&self, raw: &Value) -> Value {
-        let mut targets = self.targets.borrow_mut();
-        Resolver {
-            raw: &self.raw,
-            cache: &mut targets,
-            stack: Vec::new(),
+    /// Maps a compiled document, checking that it is one of this build.
+    fn map(file: &Path) -> Result<Self, String> {
+        let handle = fs::File::open(file).map_err(|e| e.to_string())?;
+        // Safety: cache files are only ever replaced by renaming a new file over them, never
+        // changed in place, so the mapped bytes stay as they are.
+        let map = unsafe { memmap2::Mmap::map(&handle) }.map_err(|e| e.to_string())?;
+        let compiled = rkyv::access::<ArchivedCompiled, Error>(&map).map_err(|e| e.to_string())?;
+        if compiled.format.to_native() != compile::FORMAT {
+            return Err("compiled by another version".into());
         }
-        .extend(raw)
+        Ok(Self { bytes: Bytes::Mapped(map) })
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        match &self.bytes {
+            Bytes::Mapped(map) => map,
+            Bytes::Owned(bytes) => bytes,
+        }
+    }
+
+    fn compiled(&self) -> &ArchivedCompiled {
+        // Safety: the bytes were checked when mapped, or archived by this build
+        unsafe { rkyv::access_unchecked::<ArchivedCompiled>(self.as_bytes()) }
+    }
+
+    /// Whether the document is read from a cache file shared between processes.
+    pub fn is_shared(&self) -> bool {
+        matches!(self.bytes, Bytes::Mapped(_))
+    }
+
+    /// The resolved document.
+    pub fn root(&self) -> &Node {
+        &self.compiled().root
+    }
+
+    /// A schema converted to JSON Schema, by its key (see [`compile::Compiled::converted`]).
+    pub fn converted(&self, key: &str) -> Option<&Node> {
+        self.compiled().converted.get(key).map(|v| &**v)
+    }
+
+    /// The `(type, format)` pairs a request or response body schema uses.
+    pub fn format_list(&self, key: &str) -> impl Iterator<Item = (&str, &str)> {
+        self.compiled()
+            .format_lists
+            .get(key)
+            .map(|list| list.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|pair| (pair.ty.as_str(), pair.format.as_str()))
+    }
+
+    /// The spec path of a method and a path with its placeholder names removed.
+    pub fn route(&self, method: &str, normalized: &str) -> Option<&str> {
+        self.compiled().route_index.get(method)?.get(normalized).map(|p| p.as_str())
     }
 
     /// Looks a JSON pointer such as `#/components/schemas/Pet` up in the resolved document.
-    pub fn pointer(&self, pointer: &str) -> Option<&Value> {
+    pub fn pointer(&self, pointer: &str) -> Option<&Node> {
         let keys = pointer_keys(pointer);
         self.get(&keys.iter().map(String::as_str).collect::<Vec<_>>())
     }
 
     /// Navigates object keys; `None` for missing keys and `null` values (PHP's `isset`).
-    pub fn get(&self, keys: &[&str]) -> Option<&Value> {
-        let (first, rest) = keys.split_first()?;
-        let raw_section = self.raw.get(*first)?;
-        let (mut node, rest) = match self.sections.get(*first)? {
-            Section::Leaf(cell) => (cell.get_or_init(|| self.resolve(raw_section)), rest),
-            Section::Map { entries, whole } => match rest.split_first() {
-                None => (whole.get_or_init(|| self.resolve(raw_section)), rest),
-                Some((second, rest)) => {
-                    let raw_entry = raw_section.get(*second)?;
-                    (entries.get(*second)?.get_or_init(|| self.resolve(raw_entry)), rest)
-                }
-            },
-        };
-        if node.is_null() {
-            return None;
-        }
-        for key in rest {
-            node = match node {
-                Value::Object(map) => map.get(*key)?,
-                Value::Array(list) => list.get(key.parse::<usize>().ok()?)?,
-                _ => return None,
+    pub fn get(&self, keys: &[&str]) -> Option<&Node> {
+        let mut node = self.root();
+        for key in keys {
+            node = if node.is_array() {
+                node.item(key.parse::<usize>().ok()?)?
+            } else {
+                node.get(key)?
             };
             if node.is_null() {
                 return None;
@@ -135,48 +173,36 @@ impl Document {
         Some(node)
     }
 
-    /// The spec's paths with each path item's own keys (its methods). A path item that is a
-    /// `$ref` is resolved; others are read as they are, as resolving does not change their keys.
-    fn path_items(&self) -> impl Iterator<Item = (&String, &Value)> {
-        self.raw
-            .get("paths")
-            .and_then(Value::as_object)
-            .into_iter()
-            .flatten()
-            .map(|(path, raw)| {
-                let item = match raw.get("$ref") {
-                    Some(_) => self.get(&["paths", path]).unwrap_or(&Value::Null),
-                    None => raw,
-                };
-                (path, item)
-            })
+    /// The spec's paths and their path items.
+    fn path_items(&self) -> impl Iterator<Item = (&str, &Node)> {
+        self.root().get("paths").into_iter().flat_map(Node::entries)
     }
 
-    pub fn operation(&self, path: &str, method: &str) -> Option<&Value> {
+    pub fn operation(&self, path: &str, method: &str) -> Option<&Node> {
         self.get(&["paths", path, method])
     }
 
     /// Path-level parameters followed by operation-level parameters, as the reader merged them.
-    pub fn parameters(&self, path: &str, method: &str) -> Vec<Parameter> {
+    pub fn parameters(&self, path: &str, method: &str) -> Vec<Parameter<'_>> {
         let mut out = Vec::new();
         for keys in [vec!["paths", path, "parameters"], vec!["paths", path, method, "parameters"]] {
-            if let Some(Value::Array(list)) = self.get(&keys) {
-                out.extend(list.iter().filter_map(Parameter::from_value));
+            if let Some(list) = self.get(&keys).filter(|l| l.is_array()) {
+                out.extend(list.items().filter_map(Parameter::from_node));
             }
         }
         out
     }
 
-    pub fn request_body(&self, path: &str, method: &str) -> Option<&Value> {
+    pub fn request_body(&self, path: &str, method: &str) -> Option<&Node> {
         self.get(&["paths", path, method, "requestBody"])
     }
 
     /// The response object for a status code. Without a code, the first one listed.
-    pub fn response(&self, path: &str, method: &str, status: Option<&str>) -> Option<(String, &Value)> {
-        let responses = self.get(&["paths", path, method, "responses"])?.as_object()?;
+    pub fn response(&self, path: &str, method: &str, status: Option<&str>) -> Option<(String, &Node)> {
+        let responses = self.get(&["paths", path, method, "responses"]).filter(|r| r.is_object())?;
         match status {
             Some(code) => responses.get(code).filter(|v| !v.is_null()).map(|v| (code.to_string(), v)),
-            None => responses.iter().next().map(|(k, v)| (k.clone(), v)),
+            None => responses.entries().next().map(|(k, v)| (k.to_string(), v)),
         }
     }
 
@@ -184,11 +210,11 @@ impl Document {
     pub fn security(&self, path: &str, method: &str) -> Value {
         self.get(&["paths", path, method, "security"])
             .or_else(|| self.get(&["security"]))
-            .cloned()
+            .map(Node::to_value)
             .unwrap_or_else(|| Value::Array(Vec::new()))
     }
 
-    pub fn security_scheme(&self, name: &str) -> Option<&Value> {
+    pub fn security_scheme(&self, name: &str) -> Option<&Node> {
         self.get(&["components", "securitySchemes", name])
     }
 
@@ -213,71 +239,133 @@ impl Document {
 
     fn match_path(&self, uri: &str, method: &str) -> Option<(String, IndexMap<String, Value>)> {
         for (path, item) in self.path_items() {
-            if item.get(method).is_none_or(Value::is_null) {
+            if item.get(method).is_none_or(Node::is_null) {
                 continue;
             }
             if uri == path {
-                return Some((path.clone(), IndexMap::new()));
+                return Some((path.to_string(), IndexMap::new()));
             }
             if let Some(params) = extract_template(path, uri) {
-                return Some((path.clone(), params));
+                return Some((path.to_string(), params));
             }
         }
         None
     }
+}
 
-    /// Spec paths keyed by method and by the path with its placeholder names removed.
-    pub fn route_index(&self) -> HashMap<String, HashMap<String, String>> {
-        let mut index: HashMap<String, HashMap<String, String>> = HashMap::new();
-        for (path, item) in self.path_items() {
-            let normalized = normalize_path_template(path);
-            for method in item.as_object().into_iter().flat_map(|m| m.keys()) {
-                index
-                    .entry(method.clone())
-                    .or_default()
-                    .entry(normalized.clone())
-                    .or_insert_with(|| path.clone());
-            }
-        }
-        index
+/// Where the compiled form of a spec file is cached: a file per spec path, named after the
+/// spec's modification time and size and the archive format, in a directory of the current
+/// user. `OPENAPI_VALIDATION_CACHE_DIR` sets the directory; `off` turns the cache off.
+fn cache_file(path: &str) -> Option<PathBuf> {
+    let dir = match std::env::var("OPENAPI_VALIDATION_CACHE_DIR") {
+        Ok(dir) if dir == "off" => return None,
+        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => std::env::temp_dir().join(format!("openapi-validation-{}", user_id())),
+    };
+    let canonical = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canonical).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let hash = |parts: &dyn Fn(&mut DefaultHasher)| {
+        let mut hasher = DefaultHasher::new();
+        parts(&mut hasher);
+        hasher.finish()
+    };
+    let spec = hash(&|h| canonical.hash(h));
+    let version = hash(&|h| {
+        (modified.as_nanos(), meta.len(), compile::FORMAT, env!("CARGO_PKG_VERSION")).hash(h);
+    });
+    if !dir.is_dir() {
+        create_private_dir(&dir).ok()?;
     }
+    Some(dir.join(format!("{spec:016x}-{version:016x}.rkyv")))
+}
+
+#[cfg(unix)]
+fn user_id() -> u32 {
+    // Safety: geteuid() has no preconditions and cannot fail
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn user_id() -> u32 {
+    0
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Writes a file under a temporary name and renames it into place, so that a reader sees the
+/// whole file or none, and a file mapped by a running process is never changed.
+fn write_atomically(file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = file.with_extension(format!("{}.tmp", std::process::id()));
+    let result = fs::File::create(&temporary)
+        .and_then(|mut f| f.write_all(bytes).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&temporary, file));
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
+}
+
+/// Removes cached compilations of the same spec file other than this one.
+fn remove_stale(file: &Path) {
+    let (Some(dir), Some(name)) = (file.parent(), file.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Some(prefix) = name.split('-').next() else { return };
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let other = entry.file_name();
+        let other = other.to_string_lossy();
+        if other != name && other.starts_with(prefix) && other.ends_with(".rkyv") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn yaml_value(content: &str) -> Result<Value, String> {
+    let yaml: serde_yaml::Value = serde_yaml::from_str(content).map_err(|e| e.to_string())?;
+    Ok(yaml_to_json(yaml))
 }
 
 /// A parameter object with the reader's defaults applied.
 #[derive(Debug, Clone)]
-pub struct Parameter {
-    pub name: String,
-    pub location: String,
+pub struct Parameter<'a> {
+    pub name: &'a str,
+    pub location: &'a str,
     pub required: bool,
-    pub style: String,
+    pub style: &'a str,
     pub explode: bool,
-    pub schema: Value,
+    pub schema: Option<&'a Node>,
 }
 
-impl Parameter {
-    fn from_value(v: &Value) -> Option<Self> {
-        let name = v.get("name")?.as_str()?.to_string();
-        let location = v.get("in")?.as_str()?.to_string();
-        if !matches!(location.as_str(), "query" | "header" | "path" | "cookie") {
+impl<'a> Parameter<'a> {
+    fn from_node(v: &'a Node) -> Option<Self> {
+        let name = v.get("name")?.as_str()?;
+        let location = v.get("in")?.as_str()?;
+        if !matches!(location, "query" | "header" | "path" | "cookie") {
             return None;
         }
-        let required = location == "path" || v.get("required").and_then(Value::as_bool).unwrap_or(false);
-        let style = match v.get("style").and_then(Value::as_str) {
-            Some(style) => style.to_string(),
-            None => match location.as_str() {
-                "query" | "cookie" => "form".to_string(),
-                _ => "simple".to_string(),
+        let required = location == "path" || v.get("required").and_then(Node::as_bool).unwrap_or(false);
+        let style = match v.get("style").and_then(Node::as_str) {
+            Some(style) => style,
+            None => match location {
+                "query" | "cookie" => "form",
+                _ => "simple",
             },
         };
-        let explode = v.get("explode").and_then(Value::as_bool).unwrap_or(style == "form");
-        let schema = v.get("schema").cloned().unwrap_or(Value::Null);
+        let explode = v.get("explode").and_then(Node::as_bool).unwrap_or(style == "form");
         Some(Self {
             name,
             location,
             required,
             style,
             explode,
-            schema,
+            schema: v.get("schema"),
         })
     }
 }
@@ -405,90 +493,12 @@ fn template_value(raw: &str) -> Value {
     }
 }
 
-fn pointer_keys(pointer: &str) -> Vec<String> {
+pub(crate) fn pointer_keys(pointer: &str) -> Vec<String> {
     pointer
         .replace("#/", "")
         .split('/')
         .map(|p| p.replace("~1", "/").replace("~0", "~").replace("%7B", "{").replace("%7D", "}"))
         .collect()
-}
-
-fn lookup<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> {
-    let mut node = root;
-    for key in pointer_keys(pointer) {
-        node = match node {
-            Value::Object(map) => map.get(&key)?,
-            Value::Array(list) => list.get(key.parse::<usize>().ok()?)?,
-            _ => return None,
-        };
-        if node.is_null() {
-            return None;
-        }
-    }
-    Some(node)
-}
-
-struct Resolver<'a> {
-    raw: &'a Value,
-    cache: &'a mut HashMap<String, Value>,
-    stack: Vec<String>,
-}
-
-impl Resolver<'_> {
-    /// The target of a `$ref`, resolved. `None` when it points into a `$ref` being resolved
-    /// (a recursive schema) or nowhere.
-    fn target(&mut self, pointer: &str) -> Option<Value> {
-        if let Some(v) = self.cache.get(pointer) {
-            return Some(v.clone());
-        }
-        if self.stack.iter().any(|p| p == pointer) {
-            return None;
-        }
-        let target = lookup(self.raw, pointer)?;
-        self.stack.push(pointer.to_string());
-        let resolved = self.extend(target);
-        self.stack.pop();
-        self.cache.insert(pointer.to_string(), resolved.clone());
-        Some(resolved)
-    }
-
-    /// AbstractReader::extendRef(): the keys of a `$ref`'s target replace the `$ref` in place.
-    fn extend(&mut self, data: &Value) -> Value {
-        match data {
-            Value::Object(map) => {
-                let mut out = Map::with_capacity(map.len());
-                for (key, value) in map {
-                    if is_non_empty_container(value) {
-                        out.insert(key.clone(), self.extend(value));
-                    } else if key == "$ref" && value.is_string() {
-                        match self.target(value.as_str().unwrap_or_default()) {
-                            Some(Value::Object(target)) => out.extend(target),
-                            _ => {
-                                out.insert(key.clone(), value.clone());
-                            }
-                        }
-                    } else {
-                        out.insert(key.clone(), value.clone());
-                    }
-                }
-                Value::Object(out)
-            }
-            Value::Array(list) => Value::Array(
-                list.iter()
-                    .map(|v| if is_non_empty_container(v) { self.extend(v) } else { v.clone() })
-                    .collect(),
-            ),
-            other => other.clone(),
-        }
-    }
-}
-
-fn is_non_empty_container(v: &Value) -> bool {
-    match v {
-        Value::Object(m) => !m.is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        _ => false,
-    }
 }
 
 fn yaml_to_json(v: serde_yaml::Value) -> Value {
@@ -554,8 +564,11 @@ mod tests {
         let schema = doc
             .get(&["paths", "/pets", "get", "responses", "200", "content", "application/json", "schema"])
             .unwrap();
-        assert_eq!(schema, &json!({"type": "object", "properties": {"name": {"type": "string"}}}));
-        let node = doc.pointer("#/components/schemas/Node").unwrap();
+        assert_eq!(
+            schema.to_value(),
+            json!({"type": "object", "properties": {"name": {"type": "string"}}})
+        );
+        let node = doc.pointer("#/components/schemas/Node").unwrap().to_value();
         assert_eq!(
             node["properties"]["child"]["properties"]["child"],
             json!({"$ref": "#/components/schemas/Node"})
