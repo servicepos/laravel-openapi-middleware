@@ -32,9 +32,9 @@ composer require c1st/laravel-openapi-middleware
 
 ### Prebuilt extension (Elastic Beanstalk, Amazon Linux 2023, macOS)
 
-Release tags carry the extension prebuilt for PHP 8.5 (NTS) on Amazon Linux 2023 (x86_64 and aarch64) and on macOS with Apple silicon (arm64), in the package's `extension/` folder, so nothing compiles it.
+Release tags carry the extension prebuilt for PHP 8.5 and 8.6 (NTS) on Amazon Linux 2023 (x86_64 and aarch64) and on macOS with Apple silicon (arm64), in the package's `extension/` folder, so nothing compiles it. Until Amazon Linux 2023 packages PHP 8.6, its build compiles the latest PHP 8.6 release from source to build against, with the same extension ABI as Amazon Linux's own.
 
-For local development with [Laravel Herd](https://herd.laravel.com) (PHP 8.5), install it once (it serves every site on that PHP version) and again after each update of the package, then restart Herd:
+For local development with [Laravel Herd](https://herd.laravel.com) (PHP 8.5 or 8.6), install it once (it serves every site on that PHP version) and again after each update of the package, then restart Herd:
 ```shell
 php vendor/bin/openapi-validation-extension --install
 herd restart

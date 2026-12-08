@@ -395,7 +395,7 @@ class OpenApiValidation
 
         $requestBodyData         = $request->isJson() ? $request->json()->all() : $request->all();
         $exampleResponseBodyData = $example['example'];
-        if (null !== $requestBodyData && is_array($exampleResponseBodyData) && ! isset($exampleResponseBodyData[0])) {
+        if (is_array($exampleResponseBodyData) && ! isset($exampleResponseBodyData[0])) {
             // If the request is a post or put, merge the request data to the example if the example is an object,
             // just to make the dummy data a bit more like in real life
             $exampleResponseBodyData = array_merge($exampleResponseBodyData, $requestBodyData);
